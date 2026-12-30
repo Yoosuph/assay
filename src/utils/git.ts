@@ -103,13 +103,44 @@ export function getGitDiff(
   }
 
   if (opts.baseRef) {
-    const args = ["diff", "--unified=3", "--no-color", ...relFlag, opts.baseRef];
-    const res = runGit(args, cwd);
-    const basePart = opts.baseRef.includes("..") ? opts.baseRef.split("..")[0]! : opts.baseRef;
+    if (opts.baseRef.includes("...")) {
+      const [left, right] = opts.baseRef.split("...");
+      const mb = runGit(["merge-base", left || "HEAD", right || "HEAD"], cwd);
+      const res = runGit(["diff", "--unified=3", "--no-color", ...relFlag, opts.baseRef], cwd);
+      return {
+        diffText: res.stdout,
+        targetLabel: `diff against ${opts.baseRef}`,
+        resolvedBaseRef: mb.ok && mb.stdout.trim() ? mb.stdout.trim() : left || opts.baseRef,
+      };
+    }
+
+    if (opts.baseRef.includes("..")) {
+      const basePart = opts.baseRef.split("..")[0]!;
+      const res = runGit(["diff", "--unified=3", "--no-color", ...relFlag, opts.baseRef], cwd);
+      return {
+        diffText: res.stdout,
+        targetLabel: `diff against ${opts.baseRef}`,
+        resolvedBaseRef: basePart,
+      };
+    }
+
+    // Single ref (e.g. `--base origin/main` or `--base main`):
+    // Resolve merge-base with HEAD so upstream commits on main never appear as reverse changes in this PR.
+    let diffTarget = opts.baseRef;
+    if (hasCommits(cwd)) {
+      const mb = runGit(["merge-base", opts.baseRef, "HEAD"], cwd);
+      if (mb.ok && mb.stdout.trim()) {
+        diffTarget = mb.stdout.trim();
+      }
+    }
+    const res = runGit(["diff", "--unified=3", "--no-color", ...relFlag, diffTarget], cwd);
     return {
       diffText: res.stdout,
-      targetLabel: `diff against ${opts.baseRef}`,
-      resolvedBaseRef: basePart,
+      targetLabel:
+        diffTarget !== opts.baseRef
+          ? `diff against ${opts.baseRef} (merge-base ${diffTarget.slice(0, 7)})`
+          : `diff against ${opts.baseRef}`,
+      resolvedBaseRef: diffTarget,
     };
   }
 
@@ -204,6 +235,10 @@ const DEFAULT_IGNORES = new Set([
 
 export function walkProjectFiles(repoRoot: string, ignorePatterns: string[] = []): string[] {
   const results: string[] = [];
+  const cleanDirPrefixes = ignorePatterns
+    .filter((p) => !p.startsWith("!"))
+    .map((p) => normalizePath(p).replace(/\/\*\*$/, "").replace(/\/\*$/, ""))
+    .filter((p) => p && !/[*?{}]/.test(p));
 
   function walk(dir: string): void {
     let entries: fs.Dirent[];
@@ -218,7 +253,7 @@ export function walkProjectFiles(repoRoot: string, ignorePatterns: string[] = []
       const fullPath = path.join(dir, entry.name);
       const rel = normalizePath(path.relative(repoRoot, fullPath));
       if (entry.isDirectory()) {
-        if (ignorePatterns.some((p) => p === rel || p === `${rel}/**` || rel.startsWith(`${p}/`))) {
+        if (cleanDirPrefixes.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`))) {
           continue;
         }
         walk(fullPath);

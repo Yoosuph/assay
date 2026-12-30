@@ -62,15 +62,128 @@ export function detectAssumptions(opts: {
       const sf = parseTsSourceFile(rel, content);
       const lineOf = (n: ts.Node) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
 
+      const isProvablyGuardedNonNull = (nonNullNode: ts.NonNullExpression): boolean => {
+        const inner = nonNullNode.expression;
+        const innerText = inner.getText(sf);
+
+        // Never suppress process.env or risky lookup calls (.find()!, .get()!, .pop()!, .shift()!)
+        if (
+          innerText.includes("process.env") ||
+          /\.(?:find|get|pop|shift|at)\s*\([^)]*\)$/.test(innerText)
+        ) {
+          return false;
+        }
+
+        if (ts.isElementAccessExpression(inner)) {
+          const arrText = inner.expression.getText(sf);
+          const idxNode = inner.argumentExpression;
+          const idxText = idxNode.getText(sf);
+
+          // `str.split(...)[0]!` always has at least 1 element in JS
+          if (idxText === "0" && /\.split\s*\(/.test(arrText)) {
+            return true;
+          }
+
+          // Walk up AST within current function to check loop bounds, ternaries, if-guards, and early-return guards
+          let cur: ts.Node | undefined = nonNullNode.parent;
+          while (cur) {
+            if (
+              ts.isForStatement(cur) ||
+              ts.isWhileStatement(cur)
+            ) {
+              const condText = (ts.isForStatement(cur) ? cur.condition : cur.expression)?.getText(sf) ?? "";
+              if (
+                ts.isIdentifier(idxNode) &&
+                (condText.includes(`${idxText} < ${arrText}.length`) ||
+                  condText.includes(`${idxText} <= ${arrText}.length - 1`) ||
+                  condText.includes("lo <= hi"))
+              ) {
+                return true;
+              }
+            }
+
+            if (ts.isForOfStatement(cur) || ts.isForInStatement(cur)) {
+              // Element access inside bounded iteration
+            }
+
+            if (ts.isConditionalExpression(cur) && cur.whenTrue.pos <= nonNullNode.pos && nonNullNode.end <= cur.whenTrue.end) {
+              const condText = cur.condition.getText(sf);
+              if (condText.includes(arrText)) return true;
+            }
+
+            if (ts.isIfStatement(cur) && cur.thenStatement.pos <= nonNullNode.pos && nonNullNode.end <= cur.thenStatement.end) {
+              const condText = cur.expression.getText(sf);
+              if (
+                condText === arrText ||
+                condText.includes(`${arrText} &&`) ||
+                condText.includes(`&& ${arrText}`) ||
+                condText.includes(`${arrText}.length >`) ||
+                condText.includes(`${arrText}.length >=`) ||
+                condText.includes(`${arrText}.length !== 0`)
+              ) {
+                return true;
+              }
+            }
+
+            if (ts.isBlock(cur) && ts.isNumericLiteral(idxNode)) {
+              for (const stmt of cur.statements) {
+                if (stmt.pos >= nonNullNode.pos) break;
+                if (ts.isIfStatement(stmt)) {
+                  const condText = stmt.expression.getText(sf);
+                  const thenText = stmt.thenStatement.getText(sf);
+                  const exits = /\b(?:return|continue|break|throw)\b/.test(thenText);
+                  if (
+                    exits &&
+                    (condText.includes(`!${arrText}`) ||
+                      condText.includes(`${arrText}.length === 0`) ||
+                      condText.includes(`${arrText}.length <`))
+                  ) {
+                    return true;
+                  }
+                }
+              }
+            }
+
+            // Don't cross function boundaries for index bounds
+            if (ts.isFunctionLike(cur)) break;
+            cur = cur.parent;
+          }
+          return false;
+        }
+
+        // Property access narrowed before a closure (e.g. `if (rule.foo) { arr.filter(() => rule.foo!.bar) }`)
+        if (ts.isPropertyAccessExpression(inner) || ts.isIdentifier(inner)) {
+          let cur: ts.Node | undefined = nonNullNode.parent;
+          while (cur) {
+            if (
+              ts.isIfStatement(cur) &&
+              cur.thenStatement.pos <= nonNullNode.pos &&
+              nonNullNode.end <= cur.thenStatement.end
+            ) {
+              const condText = cur.expression.getText(sf);
+              if (condText === innerText || condText.startsWith(`${innerText} &&`)) {
+                return true;
+              }
+            }
+            cur = cur.parent;
+          }
+        }
+
+        return false;
+      };
+
       const visit = (node: ts.Node): void => {
         // A. Non-null assertions (foo!.bar)
-        if (ts.isNonNullExpression(node)) {
+        if (ts.isNonNullExpression(node) && !isProvablyGuardedNonNull(node)) {
           const ln = lineOf(node);
           const exprText = node.expression.getText(sf);
+          const isHighRisk =
+            exprText.includes("process.env") ||
+            /\.(?:find|get)\s*\(/.test(exprText);
           add(
             {
               category: "nullability",
-              severity: exprText.includes("process.env") ? "high" : "medium",
+              severity: isHighRisk ? "high" : "medium",
               file: rel,
               line: ln,
               title: "Non-null assertion assumes value is always present",

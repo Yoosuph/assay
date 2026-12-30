@@ -56,28 +56,32 @@ npx assay check --base main --spec docs/spec.md --llm ollama
 
 | Language | Imports & Blast Radius | Guardrails & Assumptions | API Contract Diff | Isolated Mutation Testing |
 | --- | --- | --- | --- | --- |
-| **TypeScript / JavaScript** | Full Compiler API AST | Full AST + Regex | Functions, classes, interfaces, types, HTTP routes | Full Compiler API AST mutator |
-| **Python** | Module & relative imports | Bare `except`, untimed `requests`, guardrails | Top-level functions & signatures | Comment/string-aware structural mutator |
-| **Go** | Package imports | Discarded errors (`_`), guardrails | Exported functions & signatures | Comment/string-aware structural mutator (incl. `if err != nil`) |
-| **Rust** | `use` / `mod` resolution | `.unwrap()` panics, `unsafe` blocks, guardrails | `pub fn`, `pub struct`, `pub enum`, `pub trait` | Comment/string-aware structural mutator (skips `#[cfg(test)]`) |
+| **TypeScript / JavaScript** | Compiler API AST + `tsconfig.json` `paths`/`@/*` + monorepo workspaces | Full AST + multiline Regex + de-noised `!` bounds analysis | Functions, classes, structural interfaces, barrel re-exports, HTTP routes | Parallel Compiler API AST mutator + blast-radius test targeting |
+| **Python** | Module & relative imports | Function-scoped invariants, bare `except`, untimed `requests` | Top-level functions & arity/type diffs | Parallel comment/docstring-aware mutator + `pytest -x` targeting |
+| **Go** | Package imports | Function-scoped invariants, discarded errors (`_`) | Exported functions & arity/type diffs | Parallel comment/string-aware mutator (incl. `if err != nil`) |
+| **Rust** | `use` / `mod` resolution | Function-scoped invariants, `.unwrap()` panics, `unsafe` blocks | `pub fn`, `pub struct`, `pub enum`, `pub trait` | Parallel comment/string-aware mutator (skips `#[cfg(test)]`) |
 
-### Output Formats & CI Integration
+### Single-Pass Multi-Format Output & CI Integration
 
 ```bash
-# Machine-readable JSON (for AI coding agent feedback loops)
-assay check --format json
-
-# GitHub PR Comment Markdown
-assay check --base origin/main --format markdown --out pr-comment.md
-
-# SARIF v2.1.0 (GitHub Code Scanning & IDE Problems tab)
-assay guard --all --format sarif --out assay.sarif
-
-# Standalone zero-CDN Interactive HTML Report
-assay check --base main --redteam --html assay-report.html
+# Emit Terminal + JSON + PR Markdown + SARIF + Interactive HTML in a SINGLE pass
+assay check --base origin/main --redteam \
+  --json assay.json \
+  --markdown pr-comment.md \
+  --sarif assay.sarif \
+  --html assay-report.html
 ```
 
 Exit codes: `0` = `PASS` or `WARN` · `1` = `BLOCK` (violation ≥ `--fail-on` threshold or mutation score below `minScore`) · `2` = configuration/runtime error.
+
+### Audited Inline Suppressions (`assay-ignore`)
+
+Legitimate exceptions can be suppressed inline with a justification—and any **newly added** or **unjustified** `assay-ignore` is automatically surfaced as a **`[MUST]` item in the Comprehension Gate Checklist** so AI coding agents can never silently hide violations:
+
+```ts
+// assay-ignore assay/no-empty-catch: intentional best-effort temp cleanup
+try { fs.unlinkSync(tmpFile); } catch {}
+```
 
 ---
 

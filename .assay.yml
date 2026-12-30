@@ -48,8 +48,9 @@ rules:
     severity: critical
     files: ["src/**/*.ts"]
     exclude: ["src/core/ast-analyzer.ts", "src/config/loader.ts", "src/cli.ts"]
-    pattern: "(?:`(?:SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{[^}]+\\}|(?:SELECT|INSERT|UPDATE|DELETE)\\b[^\\n]*\\+\\s*[a-zA-Z_$])"
+    pattern: "(?:`\\s*(?:SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{[^}]+\\}|(?:SELECT|INSERT|UPDATE|DELETE)\\b[^\\n]*\\+\\s*[a-zA-Z_$])"
     ignoreComments: true
+    multiline: true
 
   - id: assay/no-eval-or-unsafe-exec
     name: No eval() or dynamic Function()

@@ -1,9 +1,9 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
-import type { DiffFile, Mutant, MutantResult, MutationReport } from "../types.js";
+import type { DiffFile, FileAnalysis, Mutant, MutantResult, MutationReport } from "../types.js";
 import { normalizePath } from "../utils/glob.js";
 import { isTestFilePath, parseTsSourceFile } from "../core/ast-analyzer.js";
 
@@ -122,13 +122,33 @@ function generateTsMutants(
       }
 
       if (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
-        pushMutant(
-          "nullish-drop-fallback",
-          `Drop nullish fallback \`${node.right.getText(sf).slice(0, 30)}\``,
-          node.getStart(sf),
-          node.getEnd(),
-          node.left.getText(sf)
-        );
+        // Avoid equivalent defensive mutants on truthy-guarded regex capture groups (e.g. `if (!match) return; match[1] ?? ""`)
+        let isEquivalentIndexFallback = false;
+        if (ts.isElementAccessExpression(node.left) && ts.isNumericLiteral(node.left.argumentExpression)) {
+          const arrName = node.left.expression.getText(sf);
+          let cur: ts.Node | undefined = node.parent;
+          while (cur && !ts.isFunctionLike(cur)) {
+            if (ts.isBlock(cur)) {
+              for (const stmt of cur.statements) {
+                if (stmt.pos >= node.pos) break;
+                if (ts.isIfStatement(stmt) && stmt.expression.getText(sf).includes(`!${arrName}`)) {
+                  isEquivalentIndexFallback = true;
+                  break;
+                }
+              }
+            }
+            cur = cur.parent;
+          }
+        }
+        if (!isEquivalentIndexFallback) {
+          pushMutant(
+            "nullish-drop-fallback",
+            `Drop nullish fallback \`${node.right.getText(sf).slice(0, 30)}\``,
+            node.getStart(sf),
+            node.getEnd(),
+            node.left.getText(sf)
+          );
+        }
       }
     }
 
@@ -517,45 +537,231 @@ function prepareSandbox(repoRoot: string): string {
   return sandboxDir;
 }
 
-function executeTestCommand(
-  command: string,
-  cwd: string,
-  timeoutMs: number
-): { exitCode: number | null; timedOut: boolean; durationMs: number; output: string } {
-  const start = Date.now();
-  const res = spawnSync(command, {
-    cwd,
-    shell: true,
-    timeout: timeoutMs,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      CI: "true",
-      ASSAY_MUTATION_RUN: "1",
-    },
-    maxBuffer: 10 * 1024 * 1024,
-  });
-
-  const durationMs = Date.now() - start;
-  const timedOut = Boolean(res.error && (res.error as NodeJS.ErrnoException).code === "ETIMEDOUT");
-  const output = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
-  return {
-    exitCode: res.status,
-    timedOut,
-    durationMs,
-    output,
-  };
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-export function runMutationTesting(opts: {
+/**
+ * Computes reverse-dependency test files ordered by proximity (direct unit tests first,
+ * transitive integration tests second) so fail-fast runners kill mutants in milliseconds.
+ */
+interface TieredTests {
+  direct: string[];
+  transitive: string[];
+}
+
+function buildReverseTestLookup(
+  repoAnalyses?: Map<string, FileAnalysis>
+): Map<string, TieredTests> {
+  const reverseDeps = new Map<string, Set<string>>();
+  if (!repoAnalyses) return new Map();
+
+  for (const [file, analysis] of repoAnalyses.entries()) {
+    for (const imp of analysis.imports) {
+      if (!imp.resolvedPath) continue;
+      let set = reverseDeps.get(imp.resolvedPath);
+      if (!set) {
+        set = new Set<string>();
+        reverseDeps.set(imp.resolvedPath, set);
+      }
+      set.add(file);
+    }
+  }
+
+  const cache = new Map<string, TieredTests>();
+
+  for (const startFile of repoAnalyses.keys()) {
+    if (isTestFilePath(startFile)) continue;
+    const visited = new Map<string, number>([[startFile, 0]]);
+    const queue: Array<{ file: string; depth: number }> = [{ file: startFile, depth: 0 }];
+    const foundTests: Array<{ file: string; depth: number }> = [];
+
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (cur.depth >= 5) continue;
+      const deps = reverseDeps.get(cur.file);
+      if (!deps) continue;
+      for (const dep of deps) {
+        if (visited.has(dep)) continue;
+        const nextDepth = cur.depth + 1;
+        visited.set(dep, nextDepth);
+        if (isTestFilePath(dep)) {
+          foundTests.push({ file: dep, depth: nextDepth });
+        } else {
+          queue.push({ file: dep, depth: nextDepth });
+        }
+      }
+    }
+
+    foundTests.sort((a, b) => a.depth - b.depth || a.file.localeCompare(b.file));
+    const direct = foundTests.filter((t) => t.depth === 1).map((t) => t.file);
+    const transitive = foundTests.filter((t) => t.depth > 1).map((t) => t.file);
+    cache.set(startFile, { direct, transitive });
+  }
+
+  return cache;
+}
+
+function readNpmTestScript(repoRoot: string): string | null {
+  try {
+    const pkgPath = path.join(repoRoot, "package.json");
+    if (!fs.existsSync(pkgPath)) return null;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+    return typeof pkg.scripts?.test === "string" ? pkg.scripts.test.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds an optimized fail-fast test command scoped to impacted test files when possible,
+ * safely falling back to the full test command when no static test dependents exist.
+ */
+function buildFastMutantCommand(
+  repoRoot: string,
+  baseTestCommand: string,
+  impactedTests: string[]
+): string {
+  const trimmed = baseTestCommand.trim();
+  const quotedTests = impactedTests.map(shellQuote).join(" ");
+
+  // Unwrap `npm test` / `npm run test` to eliminate ~350ms npm CLI overhead per mutant
+  let underlying = trimmed;
+  if (trimmed === "npm test" || trimmed === "npm run test" || trimmed === "npm t") {
+    const script = readNpmTestScript(repoRoot);
+    if (script && !script.includes("&&") && !script.includes(";")) {
+      underlying = script;
+    }
+  }
+
+  // 1. Vitest
+  if (/^(?:npx\s+)?vitest(?:\s+run)?$/.test(underlying)) {
+    const localBin = path.join(repoRoot, "node_modules", ".bin", "vitest");
+    const runner = fs.existsSync(localBin) ? "./node_modules/.bin/vitest" : "npx vitest";
+    return impactedTests.length > 0
+      ? `${runner} run --bail=1 ${quotedTests}`
+      : `${runner} run --bail=1`;
+  }
+
+  // 2. Jest
+  if (/^(?:npx\s+)?jest$/.test(underlying)) {
+    const localBin = path.join(repoRoot, "node_modules", ".bin", "jest");
+    const runner = fs.existsSync(localBin) ? "./node_modules/.bin/jest" : "npx jest";
+    return impactedTests.length > 0
+      ? `${runner} --bail ${quotedTests}`
+      : `${runner} --bail`;
+  }
+
+  // 3. Node built-in test runner (`node --test ...`)
+  if (/^node\s+--test\b/.test(underlying)) {
+    if (impactedTests.length > 0) {
+      return `node --test ${quotedTests}`;
+    }
+    return underlying;
+  }
+
+  // 4. Pytest
+  if (/^(?:python3?\s+-m\s+)?pytest$/.test(underlying)) {
+    return impactedTests.length > 0
+      ? `${underlying} -x ${quotedTests}`
+      : `${underlying} -x`;
+  }
+
+  return trimmed;
+}
+
+function executeTestCommandAsync(
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+  extraEnv?: Record<string, string>
+): Promise<{ exitCode: number | null; timedOut: boolean; durationMs: number; output: string }> {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const isPosix = process.platform !== "win32";
+    const child = spawn(command, {
+      cwd,
+      shell: true,
+      detached: isPosix,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        CI: "true",
+        ASSAY_MUTATION_RUN: "1",
+        ...extraEnv,
+      },
+    });
+
+    let output = "";
+    const MAX_CAPTURE = 8192;
+    const onData = (chunk: Buffer | string) => {
+      if (output.length < MAX_CAPTURE) {
+        output += chunk.toString();
+      }
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+
+    let timedOut = false;
+    let settled = false;
+
+    const killTree = () => {
+      if (child.pid === undefined) return;
+      try {
+        if (isPosix) {
+          process.kill(-child.pid, "SIGKILL");
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode: code,
+        timedOut,
+        durationMs: Date.now() - start,
+        output: output.trim(),
+      });
+    };
+
+    child.on("error", (err) => {
+      output += `\n${err.message}`;
+      finish(null);
+    });
+
+    child.on("close", (code) => {
+      finish(code);
+    });
+  });
+}
+
+export async function runMutationTesting(opts: {
   repoRoot: string;
   diffFiles: DiffFile[];
   targetFiles: string[];
+  repoAnalyses?: Map<string, FileAnalysis>;
   testCommand?: string;
   maxMutants?: number;
   timeoutMs?: number;
+  concurrency?: number;
   scopeToDiffLines: boolean;
-}): MutationReport {
+}): Promise<MutationReport> {
+  const suiteStart = Date.now();
   const testCommand = opts.testCommand;
   const maxMutants = opts.maxMutants ?? 20;
   const timeoutMs = opts.timeoutMs ?? 15000;
@@ -621,15 +827,62 @@ export function runMutationTesting(opts: {
       mutationScore: 100,
       results: [],
       probes: [],
+      durationMs: Date.now() - suiteStart,
       skippedReason: "No mutable TypeScript, JavaScript, Python, Go, or Rust expressions found in target scope.",
     };
   }
 
-  const sandboxDir = prepareSandbox(opts.repoRoot);
-  const results: MutantResult[] = [];
+  // Map each mutated file to its tier-1 (direct) and tier-2 (transitive) blast-radius test files
+  const reverseTestLookup = buildReverseTestLookup(opts.repoAnalyses);
+  const tier1Set = new Set<string>();
+  const allTargetedSet = new Set<string>();
+  let anyFallbackFullSuite = false;
+
+  for (const file of originalContents.keys()) {
+    const tiers = reverseTestLookup.get(file);
+    const totalForFile = (tiers?.direct.length ?? 0) + (tiers?.transitive.length ?? 0);
+    if (!tiers || totalForFile === 0) {
+      anyFallbackFullSuite = true;
+    } else {
+      const primary = tiers.direct.length > 0 ? tiers.direct : tiers.transitive;
+      for (const tf of primary) tier1Set.add(tf);
+      for (const tf of tiers.direct) allTargetedSet.add(tf);
+      for (const tf of tiers.transitive) allTargetedSet.add(tf);
+    }
+  }
+  const tier1Files = Array.from(tier1Set).sort();
+  const targetedTestFiles = Array.from(allTargetedSet).sort();
+
+  const defaultWorkers = Math.max(1, Math.min(os.cpus().length, 4));
+  const workerCount = Math.max(
+    1,
+    Math.min(opts.concurrency ?? defaultWorkers, allMutants.length)
+  );
+  const hasCargo = fs.existsSync(path.join(opts.repoRoot, "Cargo.toml"));
+
+  const sandboxes: string[] = [];
+  for (let w = 0; w < workerCount; w++) {
+    sandboxes.push(prepareSandbox(opts.repoRoot));
+  }
+
+  const orderedResults: Array<MutantResult | undefined> = new Array(allMutants.length);
 
   try {
-    const baseline = executeTestCommand(testCommand, sandboxDir, timeoutMs * 2);
+    // 1. Verify baseline passes in sandbox[0] (using primary tier-1 targeted tests when covered, else full suite)
+    const baselineCmd =
+      !anyFallbackFullSuite && tier1Files.length > 0
+        ? buildFastMutantCommand(opts.repoRoot, testCommand, tier1Files)
+        : buildFastMutantCommand(opts.repoRoot, testCommand, []);
+    const baselineEnv: Record<string, string> = hasCargo
+      ? { CARGO_TARGET_DIR: path.join(sandboxes[0]!, ".assay-cargo-target") }
+      : {};
+
+    const baseline = await executeTestCommandAsync(
+      baselineCmd,
+      sandboxes[0]!,
+      timeoutMs * 2,
+      baselineEnv
+    );
     if (baseline.timedOut || baseline.exitCode !== 0) {
       return {
         testCommand,
@@ -641,42 +894,81 @@ export function runMutationTesting(opts: {
         mutationScore: 0,
         results: [],
         probes: [],
+        targetedTestFiles,
+        durationMs: Date.now() - suiteStart,
         skippedReason: `Baseline test suite failed before mutation testing (exit ${baseline.exitCode ?? "timeout"}): ${baseline.output.slice(0, 300)}`,
       };
     }
 
-    for (const mutant of allMutants) {
-      const orig = originalContents.get(mutant.file);
-      if (orig === undefined) continue;
-      const sandboxFile = path.join(sandboxDir, mutant.file);
-      const mutatedContent =
-        orig.slice(0, mutant.startOffset) + mutant.mutated + orig.slice(mutant.endOffset);
+    // 2. Execute mutants concurrently across isolated worker sandboxes (Tier-1 unit -> Tier-2 integration escalation)
+    let nextIdx = 0;
+    const runWorker = async (workerId: number): Promise<void> => {
+      const sandboxDir = sandboxes[workerId]!;
+      const workerEnv: Record<string, string> = hasCargo
+        ? { CARGO_TARGET_DIR: path.join(sandboxDir, ".assay-cargo-target") }
+        : {};
 
-      fs.writeFileSync(sandboxFile, mutatedContent, "utf8");
-      try {
-        const run = executeTestCommand(testCommand, sandboxDir, timeoutMs);
-        let status: MutantResult["status"];
-        if (run.timedOut) {
-          status = "timeout";
-        } else if (run.exitCode === 0) {
-          status = "survived";
-        } else {
-          status = "killed";
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= allMutants.length) break;
+
+        const mutant = allMutants[idx]!;
+        const orig = originalContents.get(mutant.file);
+        if (orig === undefined) continue;
+
+        const tiers = reverseTestLookup.get(mutant.file);
+        const tier1 = tiers && tiers.direct.length > 0 ? tiers.direct : (tiers?.transitive ?? []);
+        const tier2 = tiers && tiers.direct.length > 0 ? tiers.transitive : [];
+        const cmdTier1 = buildFastMutantCommand(opts.repoRoot, testCommand, tier1);
+
+        const sandboxFile = path.join(sandboxDir, mutant.file);
+        const mutatedContent =
+          orig.slice(0, mutant.startOffset) + mutant.mutated + orig.slice(mutant.endOffset);
+
+        fs.writeFileSync(sandboxFile, mutatedContent, "utf8");
+        try {
+          let run = await executeTestCommandAsync(cmdTier1, sandboxDir, timeoutMs, workerEnv);
+          // Only escalate to tier-2 transitive integration suites if tier-1 unit tests let the mutant survive!
+          if (!run.timedOut && run.exitCode === 0 && tier2.length > 0) {
+            const cmdTier2 = buildFastMutantCommand(opts.repoRoot, testCommand, tier2);
+            const run2 = await executeTestCommandAsync(cmdTier2, sandboxDir, timeoutMs, workerEnv);
+            run = {
+              exitCode: run2.exitCode,
+              timedOut: run2.timedOut,
+              durationMs: run.durationMs + run2.durationMs,
+              output: run2.output,
+            };
+          }
+
+          let status: MutantResult["status"];
+          if (run.timedOut) {
+            status = "timeout";
+          } else if (run.exitCode === 0) {
+            status = "survived";
+          } else {
+            status = "killed";
+          }
+          orderedResults[idx] = {
+            mutant,
+            status,
+            durationMs: run.durationMs,
+            outputSnippet: status === "survived" ? undefined : run.output.slice(0, 240),
+          };
+        } finally {
+          fs.writeFileSync(sandboxFile, orig, "utf8");
         }
-        results.push({
-          mutant,
-          status,
-          durationMs: run.durationMs,
-          outputSnippet: status === "survived" ? undefined : run.output.slice(0, 240),
-        });
-      } finally {
-        fs.writeFileSync(sandboxFile, orig, "utf8");
       }
-    }
+    };
+
+    await Promise.all(sandboxes.map((_, wIdx) => runWorker(wIdx)));
   } finally {
-    fs.rmSync(sandboxDir, { recursive: true, force: true });
+    for (const dir of sandboxes) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 
+  const results = orderedResults.filter((r): r is MutantResult => r !== undefined);
   const killed = results.filter((r) => r.status === "killed").length;
   const survived = results.filter((r) => r.status === "survived").length;
   const timedOut = results.filter((r) => r.status === "timeout").length;
@@ -695,5 +987,7 @@ export function runMutationTesting(opts: {
     mutationScore,
     results,
     probes: [],
+    targetedTestFiles,
+    durationMs: Date.now() - suiteStart,
   };
 }

@@ -55,12 +55,16 @@ export function formatTerminalReport(report: AssayReport): string {
   lines.push(
     `  Verdict: ${verdictStyle}   Grade: ${gradeColor}${c.bold}${summary.grade}${c.reset} (${summary.score}/100)   Target: ${c.dim}${report.target}${c.reset}`
   );
+  const supInfo =
+    summary.suppressedCount && summary.suppressedCount > 0
+      ? `  |  Suppressed: ${summary.suppressedCount}`
+      : "";
   lines.push(
-    `  Files: ${report.diffFiles.length} changed (+${report.blastRadius.totalAdditions}/-${report.blastRadius.totalDeletions})  |  Blast radius: ${summary.blastRadiusFiles} files  |  Blocking: ${summary.blockingViolations}`
+    `  Files: ${report.diffFiles.length} changed (+${report.blastRadius.totalAdditions}/-${report.blastRadius.totalDeletions})  |  Blast radius: ${summary.blastRadiusFiles} files  |  Blocking: ${summary.blockingViolations}${supInfo}`
   );
   if (summary.mutationScore !== null) {
     lines.push(
-      `  Mutation Score: ${summary.mutationScore >= 70 ? c.green : c.red}${c.bold}${summary.mutationScore}%${c.reset} (${report.mutation?.killed ?? 0} killed, ${report.mutation?.survived ?? 0} survived of ${report.mutation?.totalMutants ?? 0})`
+      `  Mutation Score: ${summary.mutationScore >= 70 ? c.green : c.red}${c.bold}${summary.mutationScore}%${c.reset} (${report.mutation?.killed ?? 0} killed, ${report.mutation?.survived ?? 0} survived of ${report.mutation?.totalMutants ?? 0}${report.mutation?.durationMs ? ` in ${(report.mutation.durationMs / 1000).toFixed(2)}s` : ""})`
     );
   }
   lines.push(`${c.dim}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${c.reset}`);
@@ -167,9 +171,15 @@ export function formatTerminalReport(report: AssayReport): string {
     if (report.mutation.skippedReason) {
       lines.push(`  ${c.dim}${report.mutation.skippedReason}${c.reset}`);
     } else {
+      const dur = report.mutation.durationMs ? ` in ${(report.mutation.durationMs / 1000).toFixed(2)}s` : "";
       lines.push(
-        `  Command: \`${report.mutation.testCommand}\`  |  Score: ${c.bold}${report.mutation.mutationScore}%${c.reset} (${report.mutation.killed} killed, ${report.mutation.survived} survived, ${report.mutation.timedOut} timeout)`
+        `  Command: \`${report.mutation.testCommand}\`  |  Score: ${c.bold}${report.mutation.mutationScore}%${c.reset} (${report.mutation.killed} killed, ${report.mutation.survived} survived, ${report.mutation.timedOut} timeout${dur})`
       );
+      if (report.mutation.targetedTestFiles && report.mutation.targetedTestFiles.length > 0) {
+        lines.push(
+          `  ${c.dim}Blast-radius targeted tests (${report.mutation.targetedTestFiles.length}): ${report.mutation.targetedTestFiles.slice(0, 6).join(", ")}${c.reset}`
+        );
+      }
       const survived = report.mutation.results.filter((r) => r.status === "survived");
       if (survived.length > 0) {
         lines.push(`  ${c.red}${c.bold}Survived mutants (tests passed despite broken logic!):${c.reset}`);

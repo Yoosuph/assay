@@ -13,11 +13,19 @@ import type {
   RequirePatternRule,
 } from "../types.js";
 import { matchAnyGlob, normalizePath } from "../utils/glob.js";
-import { extractTsFunctionSpans, parseTsSourceFile } from "./ast-analyzer.js";
+import { extractFunctionSpans, parseTsSourceFile } from "./ast-analyzer.js";
 
 function stripCommentsFromLine(line: string): string {
   // Strip // and # line comments while trying not to break URLs like https://
   return line.replace(/(^|[^:])\/\/.*$/, "$1").replace(/(^|\s)#.*$/, "$1");
+}
+
+function stripCommentsPreserveNewlines(content: string): string {
+  return content
+    .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\r\n]/g, " "))
+    .split("\n")
+    .map((line) => stripCommentsFromLine(line))
+    .join("\n");
 }
 
 function getSnippet(lines: string[], lineNum: number): string {
@@ -74,9 +82,10 @@ function evaluateForbidPatternRule(
   diffLineFilter: Map<string, Set<number>> | null
 ): GuardrailViolation[] {
   const violations: GuardrailViolation[] = [];
+  const isMultiline = Boolean(rule.multiline) || rule.pattern.includes("\\n") || rule.pattern.includes("[\\s\\S]");
   let regex: RegExp;
   try {
-    regex = new RegExp(rule.pattern);
+    regex = new RegExp(rule.pattern, isMultiline ? "gm" : undefined);
   } catch {
     return violations;
   }
@@ -94,6 +103,68 @@ function evaluateForbidPatternRule(
 
     const lines = content.split(/\r?\n/);
     const allowedLines = diffLineFilter?.get(rel);
+
+    if (isMultiline) {
+      const normalizedContent = content.replace(/\r\n/g, "\n");
+      const searchable =
+        rule.ignoreComments !== false
+          ? stripCommentsPreserveNewlines(normalizedContent)
+          : normalizedContent;
+
+      // Precompute line start offsets for O(log N) / fast offset -> line conversion
+      const lineStarts: number[] = [0];
+      for (let idx = 0; idx < searchable.length; idx++) {
+        if (searchable[idx] === "\n") lineStarts.push(idx + 1);
+      }
+      const lineAtOffset = (off: number): number => {
+        let lo = 0;
+        let hi = lineStarts.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (lineStarts[mid]! <= off) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        return Math.max(1, hi + 1);
+      };
+
+      regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(searchable)) !== null) {
+        if (match[0].length === 0) {
+          regex.lastIndex += 1;
+          continue;
+        }
+        const startLine = lineAtOffset(match.index);
+        const endLine = lineAtOffset(match.index + match[0].length - 1);
+        if (allowedLines && allowedLines.size > 0) {
+          let touchesDiff = false;
+          for (let ln = startLine; ln <= endLine; ln++) {
+            if (allowedLines.has(ln)) {
+              touchesDiff = true;
+              break;
+            }
+          }
+          if (!touchesDiff) continue;
+        }
+        const snippet = normalizedContent
+          .slice(match.index, match.index + match[0].length)
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 140);
+        violations.push({
+          ruleId: rule.id,
+          ruleName: rule.name,
+          ruleType: rule.type,
+          severity: rule.severity,
+          file: rel,
+          line: startLine,
+          message: rule.description ?? `Forbidden pattern matched (${rule.name}).`,
+          snippet,
+          remediation: rule.remediation,
+        });
+      }
+      continue;
+    }
 
     for (let i = 0; i < lines.length; i++) {
       const lineNum = i + 1;
@@ -197,9 +268,9 @@ function evaluateRequirePatternRule(
       continue;
     }
 
-    // Function scope (AST-based for TS/JS, indented block / file fallback otherwise)
-    if (/\.[cm]?[jt]sx?$/.test(rel)) {
-      const spans = extractTsFunctionSpans(rel, content);
+    // Function scope across TS/JS, Python, Go, and Rust
+    const spans = extractFunctionSpans(rel, content);
+    if (spans.length > 0) {
       for (const span of spans) {
         if (allowedLines && allowedLines.size > 0) {
           let touchesSpan = false;
@@ -211,7 +282,8 @@ function evaluateRequirePatternRule(
           }
           if (!touchesSpan) continue;
         }
-        if (whenRegex.test(span.text) && !reqRegex.test(span.text)) {
+        const cleanSpanText = stripCommentsPreserveNewlines(span.text);
+        if (whenRegex.test(cleanSpanText) && !reqRegex.test(cleanSpanText)) {
           violations.push({
             ruleId: rule.id,
             ruleName: rule.name,
@@ -228,8 +300,9 @@ function evaluateRequirePatternRule(
         }
       }
     } else {
-      // Fallback to file scope for non-TS languages
-      if (whenRegex.test(content) && !reqRegex.test(content)) {
+      // Fallback to file scope for unsupported file extensions (e.g. .sql)
+      const cleanContent = stripCommentsPreserveNewlines(content);
+      if (whenRegex.test(cleanContent) && !reqRegex.test(cleanContent)) {
         const triggerIdx = lines.findIndex((l) => whenRegex.test(stripCommentsFromLine(l)));
         const lineNum = triggerIdx >= 0 ? triggerIdx + 1 : 1;
         violations.push({

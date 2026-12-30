@@ -52,40 +52,79 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Run Assay
-      id: run-assay
+    - name: Prepare Assay CLI
       shell: bash
       run: |
-        ARGS="check --base ${{ inputs.base }} --fail-on ${{ inputs.fail-on }} --html ${{ inputs.html-report }}"
-        if [ -n "${{ inputs.config }}" ]; then
-          ARGS="$ARGS --config ${{ inputs.config }}"
+        if [ ! -f "$GITHUB_ACTION_PATH/dist/cli.js" ] && [ -f "$GITHUB_ACTION_PATH/package.json" ]; then
+          npm --prefix "$GITHUB_ACTION_PATH" ci --ignore-scripts
+          npm --prefix "$GITHUB_ACTION_PATH" run build
         fi
-        if [ -n "${{ inputs.spec }}" ]; then
-          ARGS="$ARGS --spec ${{ inputs.spec }}"
+
+    - name: Run Assay (Single-Pass Verification)
+      id: run-assay
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_SPEC: ${{ inputs.spec }}
+        INPUT_LLM: ${{ inputs.llm }}
+        INPUT_REDTEAM: ${{ inputs.redteam }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_HTML_REPORT: ${{ inputs.html-report }}
+        INPUT_SARIF_REPORT: ${{ inputs.sarif-report }}
+      run: |
+        JSON_OUT="$(mktemp /tmp/assay-result-XXXXXX.json)"
+        MD_OUT="$(mktemp /tmp/assay-summary-XXXXXX.md)"
+
+        ARGS=(
+          "check"
+          "--base" "$INPUT_BASE"
+          "--fail-on" "$INPUT_FAIL_ON"
+          "--format" "terminal"
+          "--json" "$JSON_OUT"
+          "--markdown" "$MD_OUT"
+        )
+
+        if [ -n "$INPUT_HTML_REPORT" ]; then
+          ARGS+=("--html" "$INPUT_HTML_REPORT")
         fi
-        if [ "${{ inputs.llm }}" != "none" ]; then
-          ARGS="$ARGS --llm ${{ inputs.llm }}"
+        if [ -n "$INPUT_SARIF_REPORT" ]; then
+          ARGS+=("--sarif" "$INPUT_SARIF_REPORT")
         fi
-        if [ "${{ inputs.redteam }}" = "true" ]; then
-          ARGS="$ARGS --redteam"
+        if [ -n "$INPUT_CONFIG" ]; then
+          ARGS+=("--config" "$INPUT_CONFIG")
+        fi
+        if [ -n "$INPUT_SPEC" ]; then
+          ARGS+=("--spec" "$INPUT_SPEC")
+        fi
+        if [ -n "$INPUT_LLM" ] && [ "$INPUT_LLM" != "none" ]; then
+          ARGS+=("--llm" "$INPUT_LLM")
+        fi
+        if [ "$INPUT_REDTEAM" = "true" ]; then
+          ARGS+=("--redteam")
         fi
 
         set +e
-        npx --yes assay-verify $ARGS --format json --out /tmp/assay-result.json
-        EXIT_CODE=$?
+        if [ -f "$GITHUB_ACTION_PATH/dist/cli.js" ]; then
+          node "$GITHUB_ACTION_PATH/dist/cli.js" "${ARGS[@]}"
+          EXIT_CODE=$?
+        else
+          npx --yes assay-verify "${ARGS[@]}"
+          EXIT_CODE=$?
+        fi
         set -e
 
-        VERDICT=$(node -e "const r=require('/tmp/assay-result.json'); console.log(r.summary.verdict)")
-        GRADE=$(node -e "const r=require('/tmp/assay-result.json'); console.log(r.summary.grade)")
-        SCORE=$(node -e "const r=require('/tmp/assay-result.json'); console.log(r.summary.score)")
-        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
-        echo "grade=$GRADE" >> "$GITHUB_OUTPUT"
-        echo "score=$SCORE" >> "$GITHUB_OUTPUT"
-
-        npx --yes assay-verify $ARGS --format markdown >> "$GITHUB_STEP_SUMMARY" || true
-
-        if [ -n "${{ inputs.sarif-report }}" ]; then
-          npx --yes assay-verify guard --base ${{ inputs.base }} --format sarif --out "${{ inputs.sarif-report }}" || true
+        if [ -s "$MD_OUT" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
         fi
 
+        if [ -s "$JSON_OUT" ]; then
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `verdict=${r.summary.verdict}\ngrade=${r.summary.grade}\nscore=${r.summary.score}\n`);
+          ' "$JSON_OUT"
+        fi
+
+        rm -f "$JSON_OUT" "$MD_OUT"
         exit $EXIT_CODE

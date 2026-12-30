@@ -51,6 +51,12 @@ export interface DiffFile {
   removedLineNumbers: Set<number>;
 }
 
+export interface InterfaceMemberInfo {
+  name: string;
+  type: string;
+  optional: boolean;
+}
+
 export interface SymbolInfo {
   name: string;
   kind:
@@ -65,6 +71,7 @@ export interface SymbolInfo {
   exported: boolean;
   signature: string;
   params: ParamInfo[];
+  interfaceMembers?: InterfaceMemberInfo[];
   returnType?: string;
   line: number;
   endLine: number;
@@ -216,7 +223,19 @@ export interface MutationReport {
   mutationScore: number; // 0..100
   results: MutantResult[];
   probes: AdversarialProbe[];
+  targetedTestFiles?: string[];
+  durationMs?: number;
   skippedReason?: string;
+}
+
+export interface SuppressionEntry {
+  file: string;
+  line: number;
+  targetLine: number;
+  ruleIds: string[]; // ["*"] or specific rule IDs
+  reason: string;
+  isNewInDiff: boolean;
+  matchedCount: number;
 }
 
 export interface SpecMismatch {
@@ -257,6 +276,7 @@ export interface AssaySummary {
   totalViolations: number;
   totalAssumptions: number;
   totalApiBreakages: number;
+  suppressedCount?: number;
   blastRadiusFiles: number;
   mutationScore: number | null;
   comprehensionItemsCount: number;
@@ -277,6 +297,7 @@ export interface AssayReport {
   guardrails: GuardrailViolation[];
   assumptions: AssumptionFinding[];
   apiBreakages: ApiBreakage[];
+  suppressions?: SuppressionEntry[];
   blastRadius: BlastRadiusReport;
   mutation?: MutationReport;
   specAudit?: SpecAuditReport;
@@ -316,6 +337,7 @@ export interface ForbidPatternRule extends BaseRule {
   exclude?: string[];
   pattern: string;
   ignoreComments?: boolean;
+  multiline?: boolean;
 }
 
 export interface AstInvariantRule extends BaseRule {
@@ -370,6 +392,7 @@ export interface AssayConfig {
     maxMutants?: number;
     timeoutMs?: number;
     minScore?: number;
+    concurrency?: number;
   };
   llm?: {
     provider?: "openai" | "anthropic" | "gemini" | "ollama" | "mock" | "none";
@@ -391,6 +414,7 @@ export interface RunAssayOptions {
   runRedteam?: boolean;
   testCommand?: string;
   maxMutants?: number;
+  concurrency?: number;
   llmProvider?: "openai" | "anthropic" | "gemini" | "ollama" | "mock" | "none";
   llmModel?: string;
   failOn?: Severity;

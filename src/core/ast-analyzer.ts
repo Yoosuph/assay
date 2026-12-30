@@ -4,6 +4,7 @@ import ts from "typescript";
 import type {
   FileAnalysis,
   ImportInfo,
+  InterfaceMemberInfo,
   ParamInfo,
   SideEffectCategory,
   SymbolInfo,
@@ -113,37 +114,46 @@ export function detectSideEffects(filePath: string, content: string): SideEffect
   return Array.from(found);
 }
 
-/**
- * Resolves relative import specifiers to project-relative file paths when possible.
- */
-export function resolveRelativeImport(
-  fromFile: string,
-  specifier: string,
-  allFilesSet: Set<string>
-): string | null {
-  if (!specifier.startsWith(".")) return null;
-  const fromDir = path.posix.dirname(normalizePath(fromFile));
-  const raw = path.posix.normalize(path.posix.join(fromDir, specifier));
+export interface PathAliasRule {
+  prefix: string;
+  hasWildcard: boolean;
+  targets: string[]; // normalized repo-relative target templates (with * if hasWildcard)
+}
 
-  // Handle TypeScript ESM `.js` -> `.ts` resolution
+export interface PathAliasConfig {
+  baseUrl: string | null; // normalized repo-relative directory ("" for repoRoot)
+  rules: PathAliasRule[];
+  workspacePackages: Map<string, string>; // packageName -> repo-relative entry prefix
+}
+
+function resolveCandidatePath(rawCandidate: string, allFilesSet: Set<string>): string | null {
+  const raw = normalizePath(path.posix.normalize(rawCandidate));
   const baseNoExt = raw.replace(/\.(?:[cm]?js|jsx)$/, "");
   const candidates = [
     raw,
     `${raw}.ts`,
     `${raw}.tsx`,
     `${raw}.mts`,
+    `${raw}.cts`,
     `${raw}.js`,
     `${raw}.jsx`,
     `${raw}.mjs`,
+    `${raw}.cjs`,
     `${raw}.py`,
     `${baseNoExt}.ts`,
     `${baseNoExt}.tsx`,
     `${baseNoExt}.mts`,
+    `${baseNoExt}.cts`,
     `${baseNoExt}.js`,
     `${baseNoExt}.jsx`,
     `${raw}/index.ts`,
     `${raw}/index.tsx`,
+    `${raw}/index.mts`,
     `${raw}/index.js`,
+    `${raw}/index.mjs`,
+    `${baseNoExt}/index.ts`,
+    `${baseNoExt}/index.tsx`,
+    `${baseNoExt}/index.js`,
     `${raw}/__init__.py`,
   ];
 
@@ -154,6 +164,188 @@ export function resolveRelativeImport(
     }
   }
   return null;
+}
+
+/**
+ * Loads tsconfig.json / jsconfig.json compilerOptions.baseUrl & paths (including relative `extends`)
+ * plus workspace package.json names for monorepo cross-package resolution.
+ */
+export function loadPathAliases(repoRoot: string, allFilesSet: Set<string>): PathAliasConfig {
+  const rules: PathAliasRule[] = [];
+  let resolvedBaseUrl: string | null = null;
+  const workspacePackages = new Map<string, string>();
+
+  // 1. Discover workspace sub-packages (e.g. packages/db/package.json -> "@acme/db")
+  for (const rel of allFilesSet) {
+    if (rel !== "package.json" && rel.endsWith("/package.json")) {
+      try {
+        const pkgDir = path.posix.dirname(rel);
+        const raw = JSON.parse(fs.readFileSync(path.join(repoRoot, rel), "utf8")) as {
+          name?: string;
+          main?: string;
+          module?: string;
+          source?: string;
+        };
+        if (raw.name && typeof raw.name === "string") {
+          const entryHint = raw.source ?? raw.module ?? raw.main;
+          const targetBase = entryHint
+            ? normalizePath(path.posix.join(pkgDir, entryHint))
+            : fs.existsSync(path.join(repoRoot, pkgDir, "src"))
+              ? `${pkgDir}/src`
+              : pkgDir;
+          workspacePackages.set(raw.name, targetBase);
+        }
+      } catch {
+        // ignore invalid sub-package.json
+      }
+    }
+  }
+
+  // 2. Parse tsconfig.json / jsconfig.json
+  function readCompilerOptions(configAbsPath: string, depth = 0): {
+    baseUrl?: string;
+    paths?: Record<string, string[]>;
+    configDir: string;
+  } | null {
+    if (depth > 4 || !fs.existsSync(configAbsPath)) return null;
+    const parsed = ts.readConfigFile(configAbsPath, ts.sys.readFile);
+    if (parsed.error || !parsed.config || typeof parsed.config !== "object") return null;
+    const cfg = parsed.config as {
+      extends?: string;
+      compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
+    };
+    const configDir = path.dirname(configAbsPath);
+    let parentOpts: { baseUrl?: string; paths?: Record<string, string[]>; configDir: string } | null = null;
+    if (typeof cfg.extends === "string" && cfg.extends.startsWith(".")) {
+      const extCandidate = cfg.extends.endsWith(".json") ? cfg.extends : `${cfg.extends}.json`;
+      parentOpts = readCompilerOptions(path.resolve(configDir, extCandidate), depth + 1);
+    }
+    return {
+      baseUrl: cfg.compilerOptions?.baseUrl ?? parentOpts?.baseUrl,
+      paths: { ...(parentOpts?.paths ?? {}), ...(cfg.compilerOptions?.paths ?? {}) },
+      configDir: cfg.compilerOptions?.baseUrl ? configDir : (parentOpts?.configDir ?? configDir),
+    };
+  }
+
+  for (const cfgName of ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"]) {
+    const abs = path.join(repoRoot, cfgName);
+    const opts = readCompilerOptions(abs);
+    if (!opts) continue;
+
+    const baseDirAbs = opts.baseUrl ? path.resolve(opts.configDir, opts.baseUrl) : opts.configDir;
+    const baseDirRel = normalizePath(path.relative(repoRoot, baseDirAbs));
+    if (opts.baseUrl !== undefined) {
+      resolvedBaseUrl = baseDirRel === "." ? "" : baseDirRel;
+    }
+
+    if (opts.paths) {
+      for (const [pattern, targets] of Object.entries(opts.paths)) {
+        if (!Array.isArray(targets) || targets.length === 0) continue;
+        const starIdx = pattern.indexOf("*");
+        const hasWildcard = starIdx !== -1;
+        const prefix = hasWildcard ? pattern.slice(0, starIdx) : pattern;
+        const mappedTargets = targets
+          .filter((t): t is string => typeof t === "string")
+          .map((t) => {
+            const joined = baseDirRel && baseDirRel !== "." ? path.posix.join(baseDirRel, t) : t;
+            return normalizePath(joined);
+          });
+        if (mappedTargets.length > 0) {
+          rules.push({ prefix, hasWildcard, targets: mappedTargets });
+        }
+      }
+    }
+    break;
+  }
+
+  return { baseUrl: resolvedBaseUrl, rules, workspacePackages };
+}
+
+/**
+ * Resolves relative, tsconfig path-aliased (@/*, ~/*, baseUrl), and workspace package imports
+ * to project-relative file paths.
+ */
+export function resolveImportSpecifier(
+  fromFile: string,
+  specifier: string,
+  allFilesSet: Set<string>,
+  aliases?: PathAliasConfig
+): string | null {
+  if (!specifier) return null;
+
+  // 1. Standard relative imports (./foo, ../bar.js)
+  if (specifier.startsWith(".")) {
+    const fromDir = path.posix.dirname(normalizePath(fromFile));
+    const raw = path.posix.normalize(path.posix.join(fromDir, specifier));
+    return resolveCandidatePath(raw, allFilesSet);
+  }
+
+  // 2. Configured tsconfig/jsconfig `paths` rules
+  if (aliases) {
+    for (const rule of aliases.rules) {
+      if (rule.hasWildcard && specifier.startsWith(rule.prefix)) {
+        const rest = specifier.slice(rule.prefix.length);
+        for (const targetTpl of rule.targets) {
+          const filled = targetTpl.replace("*", rest);
+          const hit = resolveCandidatePath(filled, allFilesSet);
+          if (hit) return hit;
+        }
+      } else if (!rule.hasWildcard && specifier === rule.prefix) {
+        for (const targetTpl of rule.targets) {
+          const hit = resolveCandidatePath(targetTpl, allFilesSet);
+          if (hit) return hit;
+        }
+      }
+    }
+
+    // 3. Workspace package resolution (@acme/pkg or @acme/pkg/subpath)
+    for (const [pkgName, pkgEntryBase] of aliases.workspacePackages.entries()) {
+      if (specifier === pkgName) {
+        const hit =
+          resolveCandidatePath(pkgEntryBase, allFilesSet) ??
+          resolveCandidatePath(`${pkgEntryBase}/src`, allFilesSet);
+        if (hit) return hit;
+      } else if (specifier.startsWith(`${pkgName}/`)) {
+        const sub = specifier.slice(pkgName.length + 1);
+        const pkgRoot = pkgEntryBase.replace(/\/src$/, "");
+        const hit =
+          resolveCandidatePath(path.posix.join(pkgEntryBase, sub), allFilesSet) ??
+          resolveCandidatePath(path.posix.join(pkgRoot, sub), allFilesSet);
+        if (hit) return hit;
+      }
+    }
+
+    // 4. `baseUrl` non-relative resolution (e.g. `import "services/auth"` with baseUrl="src")
+    if (aliases.baseUrl !== null) {
+      const candidate = aliases.baseUrl ? path.posix.join(aliases.baseUrl, specifier) : specifier;
+      const hit = resolveCandidatePath(candidate, allFilesSet);
+      if (hit) return hit;
+    }
+  }
+
+  // 5. Common zero-config convention fallback: `@/foo` or `~/foo` -> `src/foo` or `foo`
+  if (specifier.startsWith("@/") || specifier.startsWith("~/")) {
+    const sub = specifier.slice(2);
+    return (
+      resolveCandidatePath(`src/${sub}`, allFilesSet) ??
+      resolveCandidatePath(`app/${sub}`, allFilesSet) ??
+      resolveCandidatePath(sub, allFilesSet)
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Backwards-compatible wrapper around resolveImportSpecifier.
+ */
+export function resolveRelativeImport(
+  fromFile: string,
+  specifier: string,
+  allFilesSet: Set<string>,
+  aliases?: PathAliasConfig
+): string | null {
+  return resolveImportSpecifier(fromFile, specifier, allFilesSet, aliases);
 }
 
 export function parseTsSourceFile(filePath: string, content: string): ts.SourceFile {
@@ -217,7 +409,6 @@ export interface FunctionSpan {
 
 /**
  * Extracts all top-level and class method function spans from a TS/JS file.
- * Used by function-scoped guardrails and assumption checks.
  */
 export function extractTsFunctionSpans(filePath: string, content: string): FunctionSpan[] {
   const sf = parseTsSourceFile(filePath, content);
@@ -270,7 +461,7 @@ export function extractTsFunctionSpans(filePath: string, content: string): Funct
         text: node.getText(sf),
         exported: true,
       });
-      return; // avoid double counting handler callback inside route
+      return;
     }
 
     ts.forEachChild(node, visit);
@@ -280,10 +471,142 @@ export function extractTsFunctionSpans(filePath: string, content: string): Funct
   return spans;
 }
 
+function extractPythonFunctionSpans(content: string): FunctionSpan[] {
+  const lines = content.split(/\r?\n/);
+  const spans: FunctionSpan[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const defMatch = line.match(/^([ \t]*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+    if (!defMatch) continue;
+
+    const baseIndent = defMatch[1]!.replace(/\t/g, "    ").length;
+    const name = defMatch[2]!;
+    const startLine = i + 1;
+    let endIdx = i;
+
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!;
+      const trimmed = next.trim();
+      if (!trimmed || trimmed.startsWith("#")) {
+        if (trimmed) endIdx = j;
+        continue;
+      }
+      const nextIndent = (next.match(/^[ \t]*/)?.[0] ?? "").replace(/\t/g, "    ").length;
+      // Allow multi-line signature continuations before colon
+      if (nextIndent <= baseIndent && !next.trimStart().startsWith(")")) {
+        break;
+      }
+      endIdx = j;
+    }
+
+    spans.push({
+      name,
+      startLine,
+      endLine: endIdx + 1,
+      text: lines.slice(i, endIdx + 1).join("\n"),
+      exported: baseIndent === 0 && !name.startsWith("_"),
+    });
+  }
+
+  return spans;
+}
+
+function countBracesOutsideStrings(line: string): number {
+  let delta = 0;
+  let inDouble = false;
+  let inBacktick = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    const next = line[i + 1] ?? "";
+    if (!inDouble && !inBacktick && ch === "/" && next === "/") break;
+    if (ch === "\\" && inDouble) {
+      i += 1;
+      continue;
+    }
+    if (!inBacktick && ch === '"') {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inDouble && ch === "`") {
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (!inDouble && !inBacktick) {
+      if (ch === "{") delta += 1;
+      else if (ch === "}") delta -= 1;
+    }
+  }
+  return delta;
+}
+
+function extractBraceFunctionSpans(content: string, lang: "go" | "rust"): FunctionSpan[] {
+  const lines = content.split(/\r?\n/);
+  const spans: FunctionSpan[] = [];
+  const headerRe =
+    lang === "go"
+      ? /^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_]\w*)\s*\(/
+      : /^\s*(pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const m = line.match(headerRe);
+    if (!m) continue;
+
+    const name = lang === "go" ? m[1]! : m[2]!;
+    const exported = lang === "go" ? /^[A-Z]/.test(name) : Boolean(m[1]);
+
+    // Find opening brace and match until depth returns to 0
+    let depth = 0;
+    let sawOpen = false;
+    let endIdx = i;
+    for (let j = i; j < lines.length; j++) {
+      const l = lines[j]!;
+      if (!sawOpen && l.trim().endsWith(";")) {
+        // Trait method declaration without body
+        break;
+      }
+      if (l.includes("{")) sawOpen = true;
+      depth += countBracesOutsideStrings(l);
+      endIdx = j;
+      if (sawOpen && depth <= 0) {
+        spans.push({
+          name,
+          startLine: i + 1,
+          endLine: endIdx + 1,
+          text: lines.slice(i, endIdx + 1).join("\n"),
+          exported,
+        });
+        break;
+      }
+    }
+  }
+
+  return spans;
+}
+
+/**
+ * Extracts function spans across TypeScript, JavaScript, Python, Go, and Rust.
+ */
+export function extractFunctionSpans(filePath: string, content: string): FunctionSpan[] {
+  const lang = detectLanguage(filePath);
+  if (lang === "typescript" || lang === "javascript") {
+    return extractTsFunctionSpans(filePath, content);
+  }
+  if (lang === "python") {
+    return extractPythonFunctionSpans(content);
+  }
+  if (lang === "go" || lang === "rust") {
+    return extractBraceFunctionSpans(content, lang);
+  }
+  return [];
+}
+
 function analyzeTypeScriptFile(
   filePath: string,
   content: string,
-  allFilesSet: Set<string>
+  allFilesSet: Set<string>,
+  aliases?: PathAliasConfig
 ): { imports: ImportInfo[]; symbols: SymbolInfo[] } {
   const sf = parseTsSourceFile(filePath, content);
   const imports: ImportInfo[] = [];
@@ -312,7 +635,7 @@ function analyzeTypeScriptFile(
       }
       imports.push({
         specifier,
-        resolvedPath: resolveRelativeImport(filePath, specifier, allFilesSet),
+        resolvedPath: resolveImportSpecifier(filePath, specifier, allFilesSet, aliases),
         line: getLineNumber(sf, node.getStart(sf)),
         namedImports,
         isTypeOnly,
@@ -323,11 +646,30 @@ function analyzeTypeScriptFile(
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
       const specifier = node.moduleSpecifier.text;
+      const namedExports: string[] = [];
+      if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const el of node.exportClause.elements) {
+          namedExports.push(el.name.text);
+          if (!node.isTypeOnly && !el.isTypeOnly) {
+            symbols.push({
+              name: el.name.text,
+              kind: "const",
+              exported: true,
+              params: [],
+              signature: `export { ${el.getText(sf)} } from "${specifier}"`,
+              line: getLineNumber(sf, el.getStart(sf)),
+              endLine: getLineNumber(sf, el.getEnd()),
+            });
+          }
+        }
+      } else {
+        namedExports.push("*");
+      }
       imports.push({
         specifier,
-        resolvedPath: resolveRelativeImport(filePath, specifier, allFilesSet),
+        resolvedPath: resolveImportSpecifier(filePath, specifier, allFilesSet, aliases),
         line: getLineNumber(sf, node.getStart(sf)),
-        namedImports: ["*"],
+        namedImports: namedExports,
         isTypeOnly: Boolean(node.isTypeOnly),
       });
     } else if (
@@ -339,7 +681,7 @@ function analyzeTypeScriptFile(
       const specifier = node.arguments[0]!.text;
       imports.push({
         specifier,
-        resolvedPath: resolveRelativeImport(filePath, specifier, allFilesSet),
+        resolvedPath: resolveImportSpecifier(filePath, specifier, allFilesSet, aliases),
         line: getLineNumber(sf, node.getStart(sf)),
         namedImports: [],
         isTypeOnly: false,
@@ -435,6 +777,24 @@ function analyzeTypeScriptFile(
       }
     } else if (ts.isInterfaceDeclaration(node)) {
       const exported = hasExportModifier(node);
+      const interfaceMembers: InterfaceMemberInfo[] = [];
+      for (const m of node.members) {
+        if (ts.isPropertySignature(m) && m.name) {
+          interfaceMembers.push({
+            name: m.name.getText(sf),
+            type: m.type ? m.type.getText(sf).replace(/\s+/g, " ") : "unknown",
+            optional: Boolean(m.questionToken),
+          });
+        } else if (ts.isMethodSignature(m) && m.name) {
+          const mParams = extractParams(sf, m.parameters);
+          const mRet = m.type ? m.type.getText(sf).replace(/\s+/g, " ") : "unknown";
+          interfaceMembers.push({
+            name: m.name.getText(sf),
+            type: `(${mParams.map((p) => `${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ")}) => ${mRet}`,
+            optional: Boolean(m.questionToken),
+          });
+        }
+      }
       const members = node.members
         .map((m) => m.getText(sf).replace(/\s+/g, " ").replace(/;$/, ""))
         .sort()
@@ -444,6 +804,7 @@ function analyzeTypeScriptFile(
         kind: "interface",
         exported,
         params: [],
+        interfaceMembers,
         signature: `interface ${node.name.text} { ${members} }`,
         line: getLineNumber(sf, node.getStart(sf)),
         endLine: getLineNumber(sf, node.getEnd()),
@@ -783,7 +1144,8 @@ function analyzeRustFile(
 export function analyzeFileContent(
   relPath: string,
   content: string,
-  allFilesSet: Set<string>
+  allFilesSet: Set<string>,
+  aliases?: PathAliasConfig
 ): FileAnalysis {
   const norm = normalizePath(relPath);
   const language = detectLanguage(norm);
@@ -791,7 +1153,7 @@ export function analyzeFileContent(
   let symbols: SymbolInfo[] = [];
 
   if (language === "typescript" || language === "javascript") {
-    const res = analyzeTypeScriptFile(norm, content, allFilesSet);
+    const res = analyzeTypeScriptFile(norm, content, allFilesSet, aliases);
     imports = res.imports;
     symbols = res.symbols;
   } else if (language === "python") {
@@ -825,6 +1187,7 @@ export function analyzeRepositoryFiles(
   relFiles: string[]
 ): Map<string, FileAnalysis> {
   const allFilesSet = new Set(relFiles.map(normalizePath));
+  const aliases = loadPathAliases(repoRoot, allFilesSet);
   const analyses = new Map<string, FileAnalysis>();
 
   for (const rel of relFiles) {
@@ -838,7 +1201,7 @@ export function analyzeRepositoryFiles(
     } catch {
       continue;
     }
-    analyses.set(norm, analyzeFileContent(norm, content, allFilesSet));
+    analyses.set(norm, analyzeFileContent(norm, content, allFilesSet, aliases));
   }
 
   return analyses;

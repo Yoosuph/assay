@@ -3,11 +3,11 @@ import path from "node:path";
 import type { ApiBreakage, DiffFile, SymbolInfo } from "../types.js";
 import { getFileAtRef } from "../utils/git.js";
 import { normalizePath } from "../utils/glob.js";
-import { analyzeFileContent, isTestFilePath } from "./ast-analyzer.js";
+import { analyzeFileContent, isTestFilePath, loadPathAliases } from "./ast-analyzer.js";
 
 /**
  * Compares exported symbols & signatures before (baseRef) and after (current working file)
- * to surface breaking API, type, and route changes deterministically.
+ * to surface breaking API, type, barrel re-export, and route changes deterministically.
  */
 export function detectApiBreakages(
   repoRoot: string,
@@ -18,6 +18,7 @@ export function detectApiBreakages(
 ): ApiBreakage[] {
   if (!baseRef) return [];
 
+  const aliases = loadPathAliases(repoRoot, allFilesSet);
   const breakages: ApiBreakage[] = [];
 
   for (const df of diffFiles) {
@@ -38,11 +39,11 @@ export function detectApiBreakages(
       }
     }
 
-    const beforeAnalysis = analyzeFileContent(oldPath, beforeContent, allFilesSet);
+    const beforeAnalysis = analyzeFileContent(oldPath, beforeContent, allFilesSet, aliases);
     const afterAnalysis =
       df.status === "deleted"
         ? { symbols: [] as SymbolInfo[] }
-        : analyzeFileContent(rel, afterContent, allFilesSet);
+        : analyzeFileContent(rel, afterContent, allFilesSet, aliases);
 
     const beforeExports = new Map<string, SymbolInfo>();
     for (const sym of beforeAnalysis.symbols) {
@@ -95,12 +96,38 @@ export function detectApiBreakages(
           }
         }
 
-        // 2. Existing parameter type changed
+        // 2. Parameter(s) removed (breaks callers passing positional arguments)
+        if (afterSym.params.length < beforeSym.params.length) {
+          const removedParams = beforeSym.params.slice(afterSym.params.length);
+          breakages.push({
+            file: rel,
+            line: afterSym.line,
+            symbol: afterSym.name,
+            kind: "param-removed",
+            severity: "high",
+            before: beforeSym.signature,
+            after: afterSym.signature,
+            message: `Removed parameter(s) (${removedParams.map((p) => p.name).join(", ")}) from exported ${afterSym.kind} \`${afterSym.name}\`; callers still passing ${beforeSym.params.length} argument(s) may fail to compile or silently drop arguments.`,
+          });
+        }
+
+        // 3. Existing parameter type or requiredness changed
         const sharedCount = Math.min(beforeSym.params.length, afterSym.params.length);
         for (let i = 0; i < sharedCount; i++) {
           const bp = beforeSym.params[i]!;
           const ap = afterSym.params[i]!;
-          if (bp.type !== ap.type && bp.type !== "unknown" && ap.type !== "unknown") {
+          if (bp.optional && !ap.optional && !ap.hasDefault) {
+            breakages.push({
+              file: rel,
+              line: afterSym.line,
+              symbol: afterSym.name,
+              kind: "param-added-required",
+              severity: "high",
+              before: `${bp.name}?: ${bp.type}`,
+              after: `${ap.name}: ${ap.type}`,
+              message: `Optional parameter \`${ap.name}\` of \`${afterSym.name}\` became required.`,
+            });
+          } else if (bp.type !== ap.type && bp.type !== "unknown" && ap.type !== "unknown") {
             breakages.push({
               file: rel,
               line: afterSym.line,
@@ -114,7 +141,7 @@ export function detectApiBreakages(
           }
         }
 
-        // 3. Return type changed
+        // 4. Return type changed
         if (
           !opts.allowReturnTypeChange &&
           beforeSym.returnType &&
@@ -130,6 +157,43 @@ export function detectApiBreakages(
             before: beforeSym.returnType,
             after: afterSym.returnType,
             message: `Return type of \`${afterSym.name}\` changed from \`${beforeSym.returnType}\` to \`${afterSym.returnType}\`.`,
+          });
+        }
+      } else if (beforeSym.kind === "interface" && beforeSym.interfaceMembers && afterSym.interfaceMembers) {
+        // Structural TypeScript interface compatibility check:
+        // Adding optional fields (`foo?: string`) is backwards-compatible!
+        // Removing fields, changing field types, making optional fields required, or adding required fields is breaking.
+        const beforeMap = new Map(beforeSym.interfaceMembers.map((m) => [m.name, m]));
+        const afterMap = new Map(afterSym.interfaceMembers.map((m) => [m.name, m]));
+        const issues: string[] = [];
+
+        for (const [mName, bm] of beforeMap.entries()) {
+          const am = afterMap.get(mName);
+          if (!am) {
+            issues.push(`removed member \`${mName}\``);
+          } else if (bm.type !== am.type) {
+            issues.push(`changed \`${mName}\` type (${bm.type} -> ${am.type})`);
+          } else if (bm.optional && !am.optional) {
+            issues.push(`made optional member \`${mName}\` required`);
+          }
+        }
+
+        for (const [mName, am] of afterMap.entries()) {
+          if (!beforeMap.has(mName) && !am.optional) {
+            issues.push(`added required member \`${mName}: ${am.type}\``);
+          }
+        }
+
+        if (issues.length > 0) {
+          breakages.push({
+            file: rel,
+            line: afterSym.line,
+            symbol: afterSym.name,
+            kind: "signature-changed",
+            severity: "high",
+            before: beforeSym.signature,
+            after: afterSym.signature,
+            message: `Breaking change in exported interface \`${afterSym.name}\`: ${issues.join("; ")}.`,
           });
         }
       } else if (

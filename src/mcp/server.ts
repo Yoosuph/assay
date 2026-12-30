@@ -1,4 +1,3 @@
-import readline from "node:readline";
 import path from "node:path";
 import type { RunAssayOptions, Severity } from "../types.js";
 import { loadConfig } from "../config/loader.js";
@@ -405,36 +404,113 @@ export async function handleMcpRequest(
   }
 }
 
+type McpFraming = "newline" | "content-length";
+
+function writeFramedResponse(resp: JsonRpcResponse, framing: McpFraming): void {
+  const json = JSON.stringify(resp);
+  if (framing === "content-length") {
+    const byteLen = Buffer.byteLength(json, "utf8");
+    process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+  } else {
+    process.stdout.write(`${json}\n`);
+  }
+}
+
 /**
- * Starts Assay's Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0).
+ * Starts Assay's Model Context Protocol server over stdio.
+ * Automatically negotiates both modern newline-delimited JSON-RPC (MCP 2024-11-05+)
+ * and LSP-style `Content-Length` header framing per message.
  */
 export function startMcpServer(defaultCwd: string): void {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
-  });
+  let buf: Buffer = Buffer.alloc(0);
 
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
+  const dispatchPayload = (rawJson: string, framing: McpFraming): void => {
     let parsed: JsonRpcRequest;
     try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      parsed = JSON.parse(rawJson) as JsonRpcRequest;
     } catch {
-      const parseErr: JsonRpcResponse = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error: invalid JSON" },
-      };
-      process.stdout.write(JSON.stringify(parseErr) + "\n");
+      writeFramedResponse(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON" },
+        },
+        framing
+      );
       return;
     }
 
     void handleMcpRequest(parsed, defaultCwd).then((resp) => {
       if (resp) {
-        process.stdout.write(JSON.stringify(resp) + "\n");
+        writeFramedResponse(resp, framing);
       }
     });
+  };
+
+  process.stdin.on("data", (chunk: Buffer | string) => {
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    buf = Buffer.concat([buf, incoming]);
+
+    while (buf.length > 0) {
+      // Trim leading whitespace/newlines between messages
+      let firstNonWs = 0;
+      while (
+        firstNonWs < buf.length &&
+        (buf[firstNonWs] === 0x20 ||
+          buf[firstNonWs] === 0x09 ||
+          buf[firstNonWs] === 0x0d ||
+          buf[firstNonWs] === 0x0a)
+      ) {
+        firstNonWs += 1;
+      }
+      if (firstNonWs > 0) {
+        buf = buf.subarray(firstNonWs);
+      }
+      if (buf.length === 0) break;
+
+      // Detect LSP-style `Content-Length:` header framing
+      const headPreview = buf.subarray(0, Math.min(buf.length, 32)).toString("ascii");
+      if (/^content-length\s*:/i.test(headPreview)) {
+        const crlfSep = buf.indexOf("\r\n\r\n");
+        const lfSep = buf.indexOf("\n\n");
+        let sepIdx = -1;
+        let sepLen = 4;
+        if (crlfSep !== -1 && (lfSep === -1 || crlfSep < lfSep)) {
+          sepIdx = crlfSep;
+          sepLen = 4;
+        } else if (lfSep !== -1) {
+          sepIdx = lfSep;
+          sepLen = 2;
+        }
+        if (sepIdx === -1) break; // Wait for complete header block
+
+        const headerText = buf.subarray(0, sepIdx).toString("ascii");
+        const lenMatch = headerText.match(/content-length\s*:\s*(\d+)/i);
+        if (!lenMatch) {
+          // Malformed header; discard header block
+          buf = buf.subarray(sepIdx + sepLen);
+          continue;
+        }
+        const contentLen = Number.parseInt(lenMatch[1]!, 10);
+        const bodyStart = sepIdx + sepLen;
+        const bodyEnd = bodyStart + contentLen;
+        if (buf.length < bodyEnd) break; // Wait for complete UTF-8 byte payload
+
+        const payload = buf.subarray(bodyStart, bodyEnd).toString("utf8");
+        buf = buf.subarray(bodyEnd);
+        dispatchPayload(payload, "content-length");
+        continue;
+      }
+
+      // Otherwise parse newline-delimited JSON-RPC 2.0
+      const nlIdx = buf.indexOf(0x0a);
+      if (nlIdx === -1) break; // Wait for terminating newline
+      const line = buf.subarray(0, nlIdx).toString("utf8").trim();
+      buf = buf.subarray(nlIdx + 1);
+      if (line) {
+        dispatchPayload(line, "newline");
+      }
+    }
   });
 
   process.stderr.write(`Assay MCP server v${ASSAY_VERSION} listening on stdio (cwd: ${defaultCwd})\n`);

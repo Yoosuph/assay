@@ -10,6 +10,7 @@ import type {
   Severity,
   SideEffectCategory,
   SpecAuditReport,
+  SuppressionEntry,
 } from "../types.js";
 import { severityMeetsThreshold } from "../config/loader.js";
 
@@ -21,11 +22,12 @@ export function buildComprehensionChecklist(params: {
   guardrails: GuardrailViolation[];
   assumptions: AssumptionFinding[];
   apiBreakages: ApiBreakage[];
+  suppressions?: SuppressionEntry[];
   blastRadius: BlastRadiusReport;
   mutation?: MutationReport;
   specAudit?: SpecAuditReport;
 }): ComprehensionItem[] {
-  const { guardrails, assumptions, apiBreakages, blastRadius, mutation, specAudit } = params;
+  const { guardrails, assumptions, apiBreakages, suppressions, blastRadius, mutation, specAudit } = params;
   const items: ComprehensionItem[] = [];
   let idx = 0;
 
@@ -33,6 +35,22 @@ export function buildComprehensionChecklist(params: {
     idx += 1;
     items.push({ id: `CHK-${String(idx).padStart(2, "0")}`, ...item });
   };
+
+  // 0. Newly added or unjustified `assay-ignore` suppressions (prevents AI agents from silently hiding violations!)
+  if (suppressions && suppressions.length > 0) {
+    for (const sup of suppressions.filter((s) => s.isNewInDiff || !s.reason).slice(0, 4)) {
+      push({
+        priority: "must-verify",
+        category: "Guardrail Suppression (assay-ignore)",
+        question: `Approve inline \`assay-ignore\` suppression for \`${sup.ruleIds.join(", ")}\` at \`${sup.file}:${sup.line}\`?`,
+        evidence: sup.reason
+          ? `Justification given: "${sup.reason}" (suppressed ${sup.matchedCount} finding(s)).`
+          : `No justification reason provided on \`assay-ignore\` comment (suppressed ${sup.matchedCount} finding(s)).`,
+        file: sup.file,
+        line: sup.line,
+      });
+    }
+  }
 
   // 1. Critical/high guardrail violations
   for (const v of guardrails.filter((g) => g.severity === "critical" || g.severity === "high").slice(0, 5)) {
@@ -171,6 +189,7 @@ export function computeSummary(params: {
   guardrails: GuardrailViolation[];
   assumptions: AssumptionFinding[];
   apiBreakages: ApiBreakage[];
+  suppressedCount?: number;
   blastRadius: BlastRadiusReport;
   mutation?: MutationReport;
   specAudit?: SpecAuditReport;
@@ -182,6 +201,7 @@ export function computeSummary(params: {
     guardrails,
     assumptions,
     apiBreakages,
+    suppressedCount,
     blastRadius,
     mutation,
     specAudit,
@@ -238,6 +258,7 @@ export function computeSummary(params: {
     totalViolations: guardrails.length,
     totalAssumptions: assumptions.length,
     totalApiBreakages: apiBreakages.length,
+    suppressedCount: suppressedCount ?? 0,
     blastRadiusFiles:
       blastRadius.changedFiles.length +
       blastRadius.directDependents.length +

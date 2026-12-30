@@ -18,6 +18,7 @@ import { computeBlastRadius } from "./core/blast-radius.js";
 import { buildComprehensionChecklist, computeSummary } from "./core/comprehension.js";
 import { parseUnifiedDiff } from "./core/diff-parser.js";
 import { evaluateGuardrails } from "./core/guardrails.js";
+import { applySuppressions, collectFileSuppressions } from "./core/suppressions.js";
 import { createLLMProvider } from "./llm/provider.js";
 import { runSpecAudit } from "./llm/spec-auditor.js";
 import { runMutationTesting } from "./redteam/mutator.js";
@@ -25,7 +26,7 @@ import { generateDeterministicProbes } from "./redteam/probe-generator.js";
 import { findRepoRoot, getGitDiff, synthesizeAddedFileDiff, walkProjectFiles } from "./utils/git.js";
 import { matchAnyGlob, normalizePath } from "./utils/glob.js";
 
-export const ASSAY_VERSION = "0.1.0";
+export const ASSAY_VERSION = "0.2.0";
 
 export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
   const repoRoot = findRepoRoot(options.cwd);
@@ -71,7 +72,7 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
     targetFiles = diffFiles.filter((d) => d.status !== "deleted").map((d) => d.path);
   }
 
-  // Whole-repo static analysis for dependency graph, boundaries, and symbols
+  // Whole-repo static analysis for dependency graph, boundaries, path aliases, and symbols
   const repoAnalyses = analyzeRepositoryFiles(repoRoot, allRepoFiles);
 
   const runGuardrailsFlag = options.runGuardrails !== false;
@@ -99,9 +100,9 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
   });
 
   // 2. Executable Guardrails
-  let guardrails: GuardrailViolation[] = [];
+  let rawGuardrails: GuardrailViolation[] = [];
   if (runGuardrailsFlag) {
-    guardrails = evaluateGuardrails({
+    rawGuardrails = evaluateGuardrails({
       repoRoot,
       rules: effectiveRules,
       targetFiles,
@@ -123,15 +124,26 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
   }
 
   // 4. Deterministic Implicit Assumptions
-  let assumptions: AssumptionFinding[] = [];
+  let rawAssumptions: AssumptionFinding[] = [];
   if (runDiffFlag) {
-    assumptions = detectAssumptions({
+    rawAssumptions = detectAssumptions({
       repoRoot,
       targetFiles,
       diffFiles,
       scopeToDiffLines,
     });
   }
+
+  // 4b. Apply inline `assay-ignore` suppressions (with diff audit trail for Comprehension Gate)
+  const collectedSuppressions = collectFileSuppressions(repoRoot, targetFiles, diffFiles);
+  const suppressionResult = applySuppressions({
+    guardrails: rawGuardrails,
+    assumptions: rawAssumptions,
+    suppressions: collectedSuppressions,
+  });
+  const guardrails = suppressionResult.guardrails;
+  let assumptions = suppressionResult.assumptions;
+  const suppressions = suppressionResult.suppressions;
 
   // 5. Hybrid LLM Spec Alignment & Semantic Assumption Audit (optional)
   let specAudit: SpecAuditReport | undefined;
@@ -170,13 +182,15 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
   // 6. Adversarial Mutation Testing & Boundary Probes (optional or `assay redteam`)
   let mutation: MutationReport | undefined;
   if (runRedteamFlag) {
-    const mutReport = runMutationTesting({
+    const mutReport = await runMutationTesting({
       repoRoot,
       diffFiles,
       targetFiles,
+      repoAnalyses,
       testCommand: options.testCommand ?? config.testCommand,
       maxMutants: options.maxMutants ?? config.mutation?.maxMutants ?? 20,
       timeoutMs: config.mutation?.timeoutMs ?? 15000,
+      concurrency: options.concurrency ?? config.mutation?.concurrency,
       scopeToDiffLines,
     });
     const deterministicProbes = generateDeterministicProbes(targetFiles, repoAnalyses);
@@ -190,6 +204,7 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
     guardrails,
     assumptions,
     apiBreakages,
+    suppressions,
     blastRadius,
     mutation,
     specAudit,
@@ -200,6 +215,7 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
     guardrails,
     assumptions,
     apiBreakages,
+    suppressedCount: suppressionResult.suppressedCount,
     blastRadius,
     mutation,
     specAudit,
@@ -223,6 +239,7 @@ export async function runAssay(options: RunAssayOptions): Promise<AssayReport> {
     guardrails,
     assumptions,
     apiBreakages,
+    suppressions,
     blastRadius,
     mutation,
     specAudit,

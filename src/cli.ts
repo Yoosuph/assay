@@ -28,6 +28,9 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     "base",
     "format",
     "html",
+    "markdown",
+    "sarif",
+    "json",
     "out",
     "config",
     "spec",
@@ -35,6 +38,8 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     "model",
     "test-cmd",
     "max-mutants",
+    "concurrency",
+    "files",
     "fail-on",
     "cwd",
   ]);
@@ -90,9 +95,10 @@ COMMANDS:
   init       Scaffold .assay.yml, GitHub Action workflow, and AI agent verification hook
 
 OPTIONS:
-  --base <ref>             Compare against git ref or range (e.g. main, origin/main..HEAD)
+  --base <ref>             Compare against git ref (uses merge-base) or range (e.g. origin/main, A..B)
   --staged                 Analyze staged git changes only
   --all                    Scan the entire repository instead of only the current diff
+  --files <paths>          Comma-separated relative file paths (or pass positional file arguments)
   --config <path>          Path to .assay.yml config file
   --spec <path>            Path to specification / PRD markdown for hybrid spec-vs-diff audit
   --llm <provider>         Enable hybrid LLM audit: openai | anthropic | gemini | ollama | mock | none
@@ -100,10 +106,14 @@ OPTIONS:
   --redteam                Include isolated mutation testing & adversarial probes during \`check\`
   --test-cmd <cmd>         Test command for mutation runner (auto-detected if omitted)
   --max-mutants <n>        Maximum mutants to evaluate (default: 20)
+  --concurrency <n>        Parallel sandbox workers for mutation testing (default: up to 4 cores)
   --fail-on <severity>     Exit code 1 threshold: critical | high | medium | low (default: high)
-  --format <fmt>           Output format: terminal | json | markdown | sarif | html (default: terminal)
-  --out <path>             Write primary formatted output to a file
-  --html <path>            Also write an interactive standalone HTML report to <path>
+  --format <fmt>           Primary output format: terminal | json | markdown | sarif | html (default: terminal)
+  --out <path>             Write primary formatted output to <path>
+  --html <path>            Also write standalone interactive HTML report in the same pass
+  --markdown <path>        Also write GitHub PR Markdown report in the same pass
+  --sarif <path>           Also write SARIF v2.1.0 report in the same pass
+  --json <path>            Also write JSON report in the same pass
   --cwd <dir>              Run against a target directory (default: current directory)
   -v, --version            Show version
   -h, --help               Show help
@@ -291,13 +301,21 @@ async function main(): Promise<void> {
   const failOn = typeof flags["fail-on"] === "string" ? (flags["fail-on"] as Severity) : undefined;
   const maxMutants =
     typeof flags["max-mutants"] === "string" ? Number.parseInt(flags["max-mutants"], 10) : undefined;
+  const concurrency =
+    typeof flags.concurrency === "string" ? Number.parseInt(flags.concurrency, 10) : undefined;
+
+  const flagFiles =
+    typeof flags.files === "string"
+      ? flags.files.split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+  const combinedFiles = [...positionals, ...flagFiles];
 
   const opts: RunAssayOptions = {
     cwd,
     baseRef: typeof flags.base === "string" ? flags.base : undefined,
     staged: Boolean(flags.staged),
     allFiles: Boolean(flags.all),
-    files: positionals.length > 0 ? positionals : undefined,
+    files: combinedFiles.length > 0 ? combinedFiles : undefined,
     configPath: typeof flags.config === "string" ? flags.config : undefined,
     specPath: typeof flags.spec === "string" ? flags.spec : undefined,
     runGuardrails: command === "check" || command === "guard",
@@ -305,9 +323,19 @@ async function main(): Promise<void> {
     runRedteam: command === "redteam" || Boolean(flags.redteam),
     testCommand: typeof flags["test-cmd"] === "string" ? flags["test-cmd"] : undefined,
     maxMutants: Number.isFinite(maxMutants) ? maxMutants : undefined,
+    concurrency: Number.isFinite(concurrency) ? concurrency : undefined,
     llmProvider: typeof flags.llm === "string" ? (flags.llm as RunAssayOptions["llmProvider"]) : undefined,
     llmModel: typeof flags.model === "string" ? flags.model : undefined,
     failOn,
+  };
+
+  const writeArtifact = (targetRelOrAbs: string, body: string, label?: string) => {
+    const abs = path.resolve(cwd, targetRelOrAbs);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, body, "utf8");
+    if (label) {
+      console.error(`Wrote ${label} report to ${abs}`);
+    }
   };
 
   try {
@@ -334,21 +362,22 @@ async function main(): Promise<void> {
     }
 
     if (typeof flags.out === "string") {
-      const outPath = path.resolve(cwd, flags.out);
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, output, "utf8");
-      if (format !== "json") {
-        console.error(`Wrote ${format} report to ${outPath}`);
-      }
+      writeArtifact(flags.out, output, format !== "json" ? format : undefined);
     } else {
       process.stdout.write(output + (output.endsWith("\n") ? "" : "\n"));
     }
 
     if (typeof flags.html === "string") {
-      const htmlPath = path.resolve(cwd, flags.html);
-      fs.mkdirSync(path.dirname(htmlPath), { recursive: true });
-      fs.writeFileSync(htmlPath, formatHtmlReport(report), "utf8");
-      console.error(`Wrote interactive HTML report to ${htmlPath}`);
+      writeArtifact(flags.html, formatHtmlReport(report), "interactive HTML");
+    }
+    if (typeof flags.markdown === "string") {
+      writeArtifact(flags.markdown, formatMarkdownReport(report), "Markdown");
+    }
+    if (typeof flags.sarif === "string") {
+      writeArtifact(flags.sarif, formatSarifReport(report), "SARIF");
+    }
+    if (typeof flags.json === "string") {
+      writeArtifact(flags.json, JSON.stringify(report, null, 2));
     }
 
     process.exit(report.summary.verdict === "BLOCK" ? 1 : 0);

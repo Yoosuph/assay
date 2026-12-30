@@ -101,7 +101,7 @@ describe("Multi-language structural mutation generation (Python, Go)", () => {
     expect(goMutants.some((m) => m.line === 13 && m.operator === "logical-and-or")).toBe(true);
   });
 
-  it("executes real isolated sandbox mutation testing on a Python project using python3 unittest", () => {
+  it("executes real isolated sandbox mutation testing on a Python project using python3 unittest", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "assay-py-mut-"));
     tempDirs.push(dir);
 
@@ -135,7 +135,7 @@ describe("Multi-language structural mutation generation (Python, Go)", () => {
     fs.writeFileSync(prodPath, pyProd);
     fs.writeFileSync(path.join(dir, "test_billing.py"), pyTest);
 
-    const report = runMutationTesting({
+    const report = await runMutationTesting({
       repoRoot: dir,
       diffFiles: [],
       targetFiles: ["billing.py"],
