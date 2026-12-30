@@ -15,6 +15,15 @@
     "sarif"
   ],
   "license": "MIT",
+  "author": "Yoosuph",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yoosuph/assay.git"
+  },
+  "homepage": "https://github.com/Yoosuph/assay#readme",
+  "bugs": {
+    "url": "https://github.com/Yoosuph/assay/issues"
+  },
   "type": "module",
   "bin": {
     "assay": "./dist/cli.js"

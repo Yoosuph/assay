@@ -100,7 +100,7 @@ export function formatSarifReport(report: AssayReport): string {
           driver: {
             name: "Assay",
             version: report.version,
-            informationUri: "https://github.com/assay-dev/assay",
+            informationUri: "https://github.com/Yoosuph/assay",
             rules: Array.from(rulesMap.values()),
           },
         },

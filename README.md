@@ -190,7 +190,7 @@ Assay requires **zero LLM calls** by default. When you want semantic spec-vs-dif
 ## GitHub Action
 
 ```yaml
-- uses: assay-dev/assay@v1
+- uses: Yoosuph/assay@v1
   with:
     base: origin/${{ github.base_ref }}
     redteam: "true"

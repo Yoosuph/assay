@@ -128,7 +128,7 @@ function runInit(cwd: string): void {
   const agentSnippetPath = path.join(repoRoot, "ASSAY_AGENT_HOOK.md");
 
   if (!fs.existsSync(assayConfigPath)) {
-    const starterYaml = `# Assay Verification Configuration — https://github.com/assay-dev/assay
+    const starterYaml = `# Assay Verification Configuration — https://github.com/Yoosuph/assay
 version: 1
 preset: recommended # minimal | recommended | strict
 failOn: high        # critical | high | medium | low

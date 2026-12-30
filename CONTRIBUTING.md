@@ -5,7 +5,7 @@ Thank you for helping improve software verification for AI-era codebases!
 ## Development Setup
 
 ```bash
-git clone https://github.com/assay-dev/assay.git
+git clone https://github.com/Yoosuph/assay.git
 cd assay
 npm install
 npm run build
