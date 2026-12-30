@@ -119,7 +119,7 @@ export function computeBlastRadius(
   // Detect Circular Testing & Weakened Test Risks
   const circularTestWarnings: CircularTestWarning[] = [];
   const changedProdFiles = diffFiles.filter(
-    (d) => d.status !== "deleted" && !isTestFilePath(d.path) && /\.[cm]?[jt]sx?$|\.py$|\.go$/.test(d.path)
+    (d) => d.status !== "deleted" && !isTestFilePath(d.path) && /\.[cm]?[jt]sx?$|\.py$|\.go$|\.rs$/.test(d.path)
   );
   const changedTestFiles = diffFiles.filter((d) => isTestFilePath(d.path));
 

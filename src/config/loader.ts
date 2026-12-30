@@ -245,6 +245,9 @@ export function detectTestCommand(repoRoot: string): string | undefined {
   if (fs.existsSync(path.join(repoRoot, "go.mod"))) {
     return "go test ./...";
   }
+  if (fs.existsSync(path.join(repoRoot, "Cargo.toml"))) {
+    return "cargo test";
+  }
   return undefined;
 }
 

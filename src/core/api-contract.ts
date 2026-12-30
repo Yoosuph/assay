@@ -23,7 +23,7 @@ export function detectApiBreakages(
   for (const df of diffFiles) {
     const rel = normalizePath(df.path);
     if (df.status === "added" || isTestFilePath(rel)) continue;
-    if (!/\.[cm]?[jt]sx?$|\.py$|\.go$/.test(rel)) continue;
+    if (!/\.[cm]?[jt]sx?$|\.py$|\.go$|\.rs$/.test(rel)) continue;
 
     const oldPath = df.oldPath ?? rel;
     const beforeContent = getFileAtRef(repoRoot, baseRef, oldPath);

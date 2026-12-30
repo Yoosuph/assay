@@ -88,7 +88,7 @@ export interface ImportInfo {
 
 export interface FileAnalysis {
   path: string;
-  language: "typescript" | "javascript" | "python" | "go" | "sql" | "other";
+  language: "typescript" | "javascript" | "python" | "go" | "rust" | "sql" | "other";
   imports: ImportInfo[];
   symbols: SymbolInfo[];
   sideEffects: SideEffectCategory[];

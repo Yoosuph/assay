@@ -44,7 +44,7 @@ export function detectAssumptions(opts: {
   for (const rawRel of targetFiles) {
     const rel = normalizePath(rawRel);
     if (isTestFilePath(rel)) continue;
-    if (!/\.[cm]?[jt]sx?$|\.py$|\.go$/.test(rel)) continue;
+    if (!/\.[cm]?[jt]sx?$|\.py$|\.go$|\.rs$/.test(rel)) continue;
 
     let content: string;
     try {
@@ -390,6 +390,48 @@ export function detectAssumptions(opts: {
           title: "Python requests call without timeout",
           assumption: "Assumes remote endpoint always responds promptly.",
           failureMode: "Worker thread can hang forever on TCP stall.",
+          snippet: trimmed.slice(0, 140),
+        });
+      }
+
+      // Rust .unwrap() in production code assumes Option/Result can never fail
+      if (rel.endsWith(".rs") && /\.unwrap\s*\(\s*\)/.test(trimmed)) {
+        add({
+          category: "error-handling",
+          severity: "high",
+          file: rel,
+          line: ln,
+          title: "Rust `.unwrap()` assumes Option/Result is always Some/Ok",
+          assumption: "Assumes this operation can never return None or Err at runtime.",
+          failureMode: "Panics and crashes the thread or service instead of propagating a structured error via `?`.",
+          snippet: trimmed.slice(0, 140),
+        });
+      }
+
+      // Rust unsafe block
+      if (rel.endsWith(".rs") && /\bunsafe\s*\{/.test(trimmed)) {
+        add({
+          category: "security-trust",
+          severity: "high",
+          file: rel,
+          line: ln,
+          title: "Rust `unsafe` block bypasses compiler memory safety",
+          assumption: "Assumes manual memory/aliasing invariants hold for every caller and input.",
+          failureMode: "Undefined behavior, memory corruption, or security vulnerabilities if invariants are violated.",
+          snippet: trimmed.slice(0, 140),
+        });
+      }
+
+      // Go silently discarded error (`_ = foo()` or `val, _ := ...`)
+      if (rel.endsWith(".go") && /,\s*_\s*:?=\s*\w+/.test(trimmed)) {
+        add({
+          category: "error-handling",
+          severity: "medium",
+          file: rel,
+          line: ln,
+          title: "Go blank identifier `_` discards returned value/error",
+          assumption: "Assumes the discarded return value or error cannot fail in a meaningful way.",
+          failureMode: "Silently proceeds with zero-value data after an I/O, parsing, or authorization error.",
           snippet: trimmed.slice(0, 140),
         });
       }

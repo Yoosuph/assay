@@ -4,6 +4,7 @@ import path from "node:path";
 import type { RunAssayOptions, Severity } from "./types.js";
 import { ASSAY_VERSION, runAssay } from "./engine.js";
 import { detectTestCommand } from "./config/loader.js";
+import { startMcpServer } from "./mcp/server.js";
 import { formatHtmlReport } from "./reporters/html.js";
 import { formatMarkdownReport } from "./reporters/markdown.js";
 import { formatSarifReport } from "./reporters/sarif.js";
@@ -84,7 +85,8 @@ COMMANDS:
   check      Full verification (guardrails + assumptions + blast radius + API contracts + optional redteam/spec)
   diff       Assumption, side-effect, API contract, and blast-radius diff review
   guard      Executable architectural guardrails check
-  redteam    Diff-targeted mutation testing & adversarial edge-case test probes
+  redteam    Diff-targeted mutation testing (TS/JS, Python, Go, Rust) & adversarial edge-case test probes
+  mcp        Start Model Context Protocol (MCP) stdio server for AI coding agents
   init       Scaffold .assay.yml, GitHub Action workflow, and AI agent verification hook
 
 OPTIONS:
@@ -95,9 +97,9 @@ OPTIONS:
   --spec <path>            Path to specification / PRD markdown for hybrid spec-vs-diff audit
   --llm <provider>         Enable hybrid LLM audit: openai | anthropic | gemini | ollama | mock | none
   --model <name>           Override LLM model name
-  --redteam                Include isolated AST mutation testing & adversarial probes during \`check\`
+  --redteam                Include isolated mutation testing & adversarial probes during \`check\`
   --test-cmd <cmd>         Test command for mutation runner (auto-detected if omitted)
-  --max-mutants <n>        Maximum AST mutants to evaluate (default: 20)
+  --max-mutants <n>        Maximum mutants to evaluate (default: 20)
   --fail-on <severity>     Exit code 1 threshold: critical | high | medium | low (default: high)
   --format <fmt>           Output format: terminal | json | markdown | sarif | html (default: terminal)
   --out <path>             Write primary formatted output to a file
@@ -112,6 +114,7 @@ EXAMPLES:
   assay check --base main --spec docs/spec.md --llm ollama --format markdown
   assay guard --all --format sarif --out assay.sarif
   assay redteam --test-cmd "npm test" --max-mutants 15
+  assay mcp --cwd .
   assay init
 `);
 }
@@ -216,21 +219,37 @@ jobs:
   if (!fs.existsSync(agentSnippetPath)) {
     const hookDoc = `# AI Coding Agent Verification Loop (Assay)
 
-Add the following instruction to your \`AGENTS.md\`, \`CLAUDE.md\`, or \`.cursorrules\` so AI agents self-verify every diff before handing it back:
+## Option 1: Native MCP Server (Recommended)
+Add Assay to your MCP client configuration (Claude Code, Cursor, Windsurf, Antigravity):
+
+\`\`\`json
+{
+  "mcpServers": {
+    "assay": {
+      "command": "npx",
+      "args": ["-y", "assay-verify", "mcp"]
+    }
+  }
+}
+\`\`\`
+
+This gives agents native tools: \`assay_blast_radius\`, \`assay_guard\`, \`assay_diff\`, \`assay_check\`, and \`assay_redteam\`, plus the \`assay://config\` guardrail resource.
+
+## Option 2: CLI Instruction Hook (\`AGENTS.md\` / \`CLAUDE.md\` / \`.cursorrules\`)
 
 \`\`\`markdown
 ## Mandatory Verification Before Finishing
 Before declaring any code change complete:
-1. Run \`npx assay check --format json\` and resolve every \`critical\` or \`high\` guardrail violation and unintended API breakage.
+1. Run \`npx assay check --format json\` (or call \`assay_check\`) and resolve every \`critical\` or \`high\` guardrail violation and unintended API breakage.
 2. Review all surfaced \`assumptions\` and either enforce them explicitly in code (runtime validation / fail-closed guards) or document them in your summary.
-3. For security, auth, billing, or core logic changes, run \`npx assay redteam\` and eliminate survived mutants by adding targeted edge-case tests.
+3. For security, auth, billing, or core logic changes, run \`npx assay redteam\` (or call \`assay_redteam\`) and eliminate survived mutants by adding targeted edge-case tests.
 \`\`\`
 `;
     fs.writeFileSync(agentSnippetPath, hookDoc, "utf8");
     console.log(`Created ${path.relative(cwd, agentSnippetPath)}`);
   }
 
-  console.log("\nAssay initialized! Run `assay check` on your next diff.");
+  console.log("\nAssay initialized! Run `assay check` on your next diff or `assay mcp` for agent integration.");
 }
 
 async function main(): Promise<void> {
@@ -250,6 +269,11 @@ async function main(): Promise<void> {
   if (command === "init") {
     runInit(cwd);
     process.exit(0);
+  }
+
+  if (command === "mcp") {
+    startMcpServer(cwd);
+    return;
   }
 
   const validCommands = new Set(["check", "diff", "guard", "redteam"]);

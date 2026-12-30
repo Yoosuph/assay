@@ -48,8 +48,18 @@ npx assay check --base main --spec docs/spec.md --llm ollama
 - `assay check` — Full unified check: guardrails + implicit assumptions + blast radius + API contract diff (+ optional `--redteam` and `--spec`/`--llm`).
 - `assay diff` — Focused assumption, side-effect, API contract, and blast-radius diff review.
 - `assay guard` — Run executable architectural and domain guardrails only (supports `--all` for full-repo audits).
-- `assay redteam` — Run isolated diff-targeted AST mutation testing and generate adversarial edge-case test scaffolds.
+- `assay redteam` — Run isolated diff-targeted mutation testing (TS/JS, Python, Go, Rust) and generate adversarial edge-case test scaffolds.
+- `assay mcp` — Start Assay's native Model Context Protocol (MCP) stdio server for AI coding agents.
 - `assay init` — Auto-detect your test runner and scaffold `.assay.yml`, `.github/workflows/assay.yml`, and `ASSAY_AGENT_HOOK.md`.
+
+### Language Support Matrix
+
+| Language | Imports & Blast Radius | Guardrails & Assumptions | API Contract Diff | Isolated Mutation Testing |
+| --- | --- | --- | --- | --- |
+| **TypeScript / JavaScript** | Full Compiler API AST | Full AST + Regex | Functions, classes, interfaces, types, HTTP routes | Full Compiler API AST mutator |
+| **Python** | Module & relative imports | Bare `except`, untimed `requests`, guardrails | Top-level functions & signatures | Comment/string-aware structural mutator |
+| **Go** | Package imports | Discarded errors (`_`), guardrails | Exported functions & signatures | Comment/string-aware structural mutator (incl. `if err != nil`) |
+| **Rust** | `use` / `mod` resolution | `.unwrap()` panics, `unsafe` blocks, guardrails | `pub fn`, `pub struct`, `pub enum`, `pub trait` | Comment/string-aware structural mutator (skips `#[cfg(test)]`) |
 
 ### Output Formats & CI Integration
 
@@ -68,6 +78,33 @@ assay check --base main --redteam --html assay-report.html
 ```
 
 Exit codes: `0` = `PASS` or `WARN` · `1` = `BLOCK` (violation ≥ `--fail-on` threshold or mutation score below `minScore`) · `2` = configuration/runtime error.
+
+---
+
+## Native MCP Server for AI Coding Agents
+
+Connect Assay directly to Claude Code, Cursor, Windsurf, or Antigravity via MCP so agents can check blast radius *before* editing and self-verify *before* finishing:
+
+```json
+{
+  "mcpServers": {
+    "assay": {
+      "command": "npx",
+      "args": ["-y", "assay-verify", "mcp"]
+    }
+  }
+}
+```
+
+**Exposed MCP Tools:**
+- `assay_blast_radius` — Inspect direct/transitive dependents & entrypoints *before* modifying a file.
+- `assay_check` — Full verification gate returning structured JSON findings & comprehension checklist.
+- `assay_guard` — Run `.assay.yml` executable architectural & domain guardrails.
+- `assay_diff` — Surface implicit assumptions, side effects, and breaking API contract diffs.
+- `assay_redteam` — Execute isolated diff-targeted mutation testing and generate adversarial edge-case probes.
+
+**Exposed MCP Resources:**
+- `assay://config` — Reads the active `.assay.yml` ruleset so agents know repo invariants upfront.
 
 ---
 
@@ -144,11 +181,9 @@ Assay requires **zero LLM calls** by default. When you want semantic spec-vs-dif
 
 ---
 
-## AI Coding Agent Loop
+## AI Coding Agent Loop (`AGENTS.md` / `CLAUDE.md`)
 
-Drop this into your `AGENTS.md`, `CLAUDE.md`, or `.cursorrules`:
-
-> Before finishing a task, run `npx assay check --format json`. Fix all `critical`/`high` guardrail violations and unintended API breakages, review all surfaced `assumptions`, and run `npx assay redteam` on business-critical logic to eliminate survived mutants.
+> Before finishing a task, call `assay_check` (or run `npx assay check --format json`). Fix all `critical`/`high` guardrail violations and unintended API breakages, review all surfaced `assumptions`, and run `assay_redteam` on business-critical logic to eliminate survived mutants.
 
 ---
 

@@ -16,6 +16,7 @@ export function detectLanguage(filePath: string): FileAnalysis["language"] {
   if ([".js", ".jsx", ".mjs", ".cjs"].includes(ext)) return "javascript";
   if (ext === ".py") return "python";
   if (ext === ".go") return "go";
+  if (ext === ".rs") return "rust";
   if (ext === ".sql") return "sql";
   return "other";
 }
@@ -25,7 +26,7 @@ export function isTestFilePath(filePath: string): boolean {
   return (
     /(?:^|\/)(?:__tests__|tests?|spec|specs)\//.test(p) ||
     /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p) ||
-    /_test\.(?:go|py)$/.test(p) ||
+    /_test\.(?:go|py|rs)$/.test(p) ||
     /(?:^|\/)test_[^/]+\.py$/.test(p)
   );
 }
@@ -37,7 +38,8 @@ export function isLikelyEntrypoint(filePath: string, content: string): boolean {
     /(?:^|\/)(?:index|main|app|server|cli|handler|route|routes|page|layout|api)\.[cm]?[jt]sx?$/.test(p) ||
     /(?:^|\/)(?:routes|controllers|handlers|endpoints|pages|api|cmd)\//.test(p) ||
     /(?:^|\/)(?:main|app|wsgi|asgi|manage)\.py$/.test(p) ||
-    /(?:^|\/)main\.go$/.test(p)
+    /(?:^|\/)main\.go$/.test(p) ||
+    /(?:^|\/)(?:main|lib)\.rs$/.test(p)
   ) {
     return true;
   }
@@ -652,6 +654,132 @@ function analyzeGoFile(
   return { imports, symbols };
 }
 
+function analyzeRustFile(
+  filePath: string,
+  content: string,
+  allFilesSet: Set<string>
+): { imports: ImportInfo[]; symbols: SymbolInfo[] } {
+  const imports: ImportInfo[] = [];
+  const symbols: SymbolInfo[] = [];
+  const lines = content.split(/\r?\n/);
+  const dir = path.posix.dirname(normalizePath(filePath));
+
+  const resolveRustMod = (modPath: string): string | null => {
+    const clean = modPath
+      .replace(/^crate::/, "src/")
+      .replace(/^super::/, `${path.posix.dirname(dir)}/`)
+      .replace(/^self::/, `${dir}/`)
+      .replace(/::/g, "/");
+    const segments = clean.split("/");
+    // Try full path, then parent module (when last segment is an imported symbol)
+    const tries = [clean, segments.slice(0, -1).join("/")];
+    for (const t of tries) {
+      if (!t) continue;
+      for (const cand of [`${t}.rs`, `${t}/mod.rs`, `src/${t}.rs`, `src/${t}/mod.rs`]) {
+        const norm = normalizePath(path.posix.normalize(cand));
+        if (allFilesSet.has(norm)) return norm;
+      }
+    }
+    return null;
+  };
+
+  lines.forEach((line, idx) => {
+    const lineNum = idx + 1;
+    const trimmed = line.trim();
+
+    // `use crate::foo::bar;` or `use super::baz;`
+    const useMatch = trimmed.match(/^(?:pub\s+)?use\s+([^;{]+)(?:\{([^}]+)\})?;/);
+    if (useMatch) {
+      const base = useMatch[1]!.trim().replace(/::$/, "");
+      const named = useMatch[2]
+        ? useMatch[2].split(",").map((s) => s.trim()).filter(Boolean)
+        : [base.split("::").pop() ?? base];
+      imports.push({
+        specifier: base,
+        resolvedPath: resolveRustMod(base),
+        line: lineNum,
+        namedImports: named,
+        isTypeOnly: false,
+      });
+      return;
+    }
+
+    // `mod foo;`
+    const modMatch = trimmed.match(/^(?:pub\s+)?mod\s+(\w+)\s*;/);
+    if (modMatch) {
+      const modName = modMatch[1]!;
+      const resolved =
+        resolveRustMod(`${dir}/${modName}`) ??
+        resolveRustMod(`src/${modName}`);
+      imports.push({
+        specifier: modName,
+        resolvedPath: resolved,
+        line: lineNum,
+        namedImports: [modName],
+        isTypeOnly: false,
+      });
+      return;
+    }
+
+    // `pub async fn foo(a: i64, b: &str) -> Result<...>`
+    const fnMatch = trimmed.match(/^(pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^{;]+))?/);
+    if (fnMatch) {
+      const exported = Boolean(fnMatch[1]);
+      const isAsync = Boolean(fnMatch[2]);
+      const name = fnMatch[3]!;
+      const rawParams = fnMatch[4]!.trim();
+      const returnType = fnMatch[5]?.trim();
+      const params: ParamInfo[] = rawParams
+        ? rawParams
+            .split(",")
+            .map((p) => p.trim())
+            .filter((p) => p && !/^&?(?:mut\s+)?self$/.test(p))
+            .map((p) => {
+              const colonIdx = p.indexOf(":");
+              if (colonIdx === -1) {
+                return { name: p, type: "unknown", optional: false, hasDefault: false };
+              }
+              return {
+                name: p.slice(0, colonIdx).trim().replace(/^mut\s+/, ""),
+                type: p.slice(colonIdx + 1).trim(),
+                optional: p.slice(colonIdx + 1).trim().startsWith("Option<"),
+                hasDefault: false,
+              };
+            })
+        : [];
+      symbols.push({
+        name,
+        kind: "function",
+        exported,
+        params,
+        returnType,
+        isAsync,
+        signature: formatSignature(name, params, returnType, isAsync),
+        line: lineNum,
+        endLine: lineNum,
+      });
+      return;
+    }
+
+    const structMatch = trimmed.match(/^pub\s+(struct|enum|trait)\s+([A-Za-z_]\w*)/);
+    if (structMatch) {
+      const kind = structMatch[1] === "enum" ? "enum" : structMatch[1] === "trait" ? "interface" : "class";
+      const name = structMatch[2]!;
+      symbols.push({
+        name,
+        kind,
+        exported: true,
+        params: [],
+        signature: `pub ${structMatch[1]} ${name}`,
+        line: lineNum,
+        endLine: lineNum,
+      });
+    }
+  });
+
+  return { imports, symbols };
+}
+
 export function analyzeFileContent(
   relPath: string,
   content: string,
@@ -672,6 +800,10 @@ export function analyzeFileContent(
     symbols = res.symbols;
   } else if (language === "go") {
     const res = analyzeGoFile(norm, content, allFilesSet);
+    imports = res.imports;
+    symbols = res.symbols;
+  } else if (language === "rust") {
+    const res = analyzeRustFile(norm, content, allFilesSet);
     imports = res.imports;
     symbols = res.symbols;
   }

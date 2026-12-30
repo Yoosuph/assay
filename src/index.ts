@@ -16,3 +16,4 @@ export { formatTerminalReport } from "./reporters/terminal.js";
 export { formatMarkdownReport } from "./reporters/markdown.js";
 export { formatSarifReport } from "./reporters/sarif.js";
 export { formatHtmlReport } from "./reporters/html.js";
+export { handleMcpRequest, startMcpServer } from "./mcp/server.js";
