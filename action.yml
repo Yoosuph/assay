@@ -1,0 +1,91 @@
+name: "Assay Verification Gate"
+description: "Executable guardrails, assumption & blast-radius diff review, and adversarial mutation verification for PRs."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  base:
+    description: "Git base ref to diff against (e.g., origin/main)"
+    required: false
+    default: "HEAD~1"
+  config:
+    description: "Path to .assay.yml configuration file"
+    required: false
+    default: ""
+  spec:
+    description: "Optional path to a spec/PRD markdown file for hybrid alignment audit"
+    required: false
+    default: ""
+  llm:
+    description: "Optional LLM provider (openai | anthropic | gemini | ollama | none)"
+    required: false
+    default: "none"
+  redteam:
+    description: "Run isolated diff-targeted mutation testing (true | false)"
+    required: false
+    default: "false"
+  fail-on:
+    description: "Minimum severity to fail the workflow (critical | high | medium | low)"
+    required: false
+    default: "high"
+  html-report:
+    description: "Output path for standalone interactive HTML report"
+    required: false
+    default: "assay-report.html"
+  sarif-report:
+    description: "Optional output path for SARIF v2.1.0 report"
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: "Verification verdict (PASS | WARN | BLOCK)"
+    value: ${{ steps.run-assay.outputs.verdict }}
+  grade:
+    description: "Risk grade (A-F)"
+    value: ${{ steps.run-assay.outputs.grade }}
+  score:
+    description: "Confidence score (0-100)"
+    value: ${{ steps.run-assay.outputs.score }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Assay
+      id: run-assay
+      shell: bash
+      run: |
+        ARGS="check --base ${{ inputs.base }} --fail-on ${{ inputs.fail-on }} --html ${{ inputs.html-report }}"
+        if [ -n "${{ inputs.config }}" ]; then
+          ARGS="$ARGS --config ${{ inputs.config }}"
+        fi
+        if [ -n "${{ inputs.spec }}" ]; then
+          ARGS="$ARGS --spec ${{ inputs.spec }}"
+        fi
+        if [ "${{ inputs.llm }}" != "none" ]; then
+          ARGS="$ARGS --llm ${{ inputs.llm }}"
+        fi
+        if [ "${{ inputs.redteam }}" = "true" ]; then
+          ARGS="$ARGS --redteam"
+        fi
+
+        set +e
+        npx --yes assay-verify $ARGS --format json --out /tmp/assay-result.json
+        EXIT_CODE=$?
+        set -e
+
+        VERDICT=$(node -e "const r=require('/tmp/assay-result.json'); console.log(r.summary.verdict)")
+        GRADE=$(node -e "const r=require('/tmp/assay-result.json'); console.log(r.summary.grade)")
+        SCORE=$(node -e "const r=require('/tmp/assay-result.json'); console.log(r.summary.score)")
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "grade=$GRADE" >> "$GITHUB_OUTPUT"
+        echo "score=$SCORE" >> "$GITHUB_OUTPUT"
+
+        npx --yes assay-verify $ARGS --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+
+        if [ -n "${{ inputs.sarif-report }}" ]; then
+          npx --yes assay-verify guard --base ${{ inputs.base }} --format sarif --out "${{ inputs.sarif-report }}" || true
+        fi
+
+        exit $EXIT_CODE

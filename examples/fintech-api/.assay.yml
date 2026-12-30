@@ -1,0 +1,31 @@
+version: 1
+preset: recommended
+failOn: high
+testCommand: "node --test tests/*.test.js"
+
+entrypoints:
+  - "src/routes/**"
+
+mutation:
+  maxMutants: 12
+  timeoutMs: 10000
+  minScore: 75
+
+rules:
+  - id: arch/no-ui-to-db
+    name: UI widgets must not import database repositories directly
+    type: boundary
+    severity: high
+    from: ["src/ui/**"]
+    disallow: ["src/db/**"]
+    remediation: "Fetch data through src/routes or src/services instead of coupling UI to database access."
+
+  - id: security/tenant-scoped-queries
+    name: Every database repository query must filter by tenantId
+    type: require-pattern
+    severity: critical
+    files: ["src/db/**/*.js"]
+    when: "\\b(?:SELECT|UPDATE|DELETE)\\b|\\.query\\s*\\("
+    require: "\\btenantId\\b"
+    scope: function
+    remediation: "Include tenantId in the SQL WHERE clause and function parameters to prevent cross-tenant data exposure."
