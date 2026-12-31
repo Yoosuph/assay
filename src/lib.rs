@@ -1,0 +1,22 @@
+pub mod api_contract;
+pub mod assumptions;
+pub mod ast;
+pub mod blast_radius;
+pub mod comprehension;
+pub mod config;
+pub mod diff;
+pub mod engine;
+pub mod git;
+pub mod glob;
+pub mod guardrails;
+pub mod llm;
+pub mod mcp;
+pub mod mutator;
+pub mod probes;
+pub mod reporters;
+pub mod suppressions;
+pub mod types;
+
+pub use engine::run_assay;
+pub use reporters::format_report;
+pub use types::{AssayConfig, AssayReport, GuardrailRule, RunAssayOptions, Severity};

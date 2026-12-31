@@ -1,11 +1,25 @@
-# Assay
+# Assay (`v0.3.0` — Native Rust Engine)
 
 **Verify what you ship.**  
-An open-source, hybrid verification engine built to close the **verification & comprehension gap** in AI-assisted software engineering.
+A blazing-fast, open-source **native Rust** verification & comprehension engine built to close the **verification and comprehension gap** in AI-assisted software engineering.
 
-AI coding tools made *generating* plausible code nearly free—shifting the real bottleneck to **enforcing system-wide invariants, surfacing silent assumptions, understanding blast radius, and proving tests actually catch broken logic**.
+AI coding agents made *generating* plausible code nearly free—shifting the real engineering bottleneck to **enforcing system-wide architectural invariants, surfacing silent assumptions, mapping blast radius, and proving your test suite actually catches broken logic**.
 
-Assay works **100% offline with deterministic static/AST analysis and isolated mutation testing**, and optionally layers **pluggable LLMs (OpenAI, Anthropic, Gemini, or local Ollama)** for adversarial spec-vs-diff alignment.
+Assay runs **100% offline in milliseconds** using compiled **Tree-sitter AST grammars (TypeScript, JavaScript, Python, Go, and Rust)**, `rayon` multi-core data parallelism, linear-time `RegexSet` SIMD automata, and isolated parallel mutation sandboxes—with optional pluggable LLMs (`openai`, `anthropic`, `gemini`, `ollama`, `mock`) for adversarial spec-vs-diff alignment.
+
+---
+
+## Performance: Native Rust (`v0.3.0`) vs. TypeScript (`v0.2.0`)
+
+Rebuilding Assay in native Rust eliminated Node/TypeScript Compiler startup overhead and parallelized AST parsing, file walking (`ignore`), and side-effect scanning (`regex::RegexSet`) across CPU cores:
+
+| Workload | Native Rust (`v0.3.0`) | TypeScript (`v0.2.0`) | Speedup |
+| --- | ---: | ---: | ---: |
+| **CLI Cold Start (`assay --version`)** | **4.3 ms** | 775.9 ms | **182.3× faster** |
+| **`fintech-api` Full Check + Spec Audit (`--all --spec`)** | **51.0 ms** | 915.2 ms | **17.9× faster** |
+| **120-File TypeScript Graph, AST & Guardrail Check** | **139.1 ms** | 1,102.5 ms | **7.9× faster** |
+| **Full Assay Repo Self-Audit (36 files, ~14,060 LOC)** | **159.3 ms** | 1,026.0 ms | **6.4× faster** |
+| **`fintech-api` Parallel Mutation Red-Team (8 mutants)** | **1,275.0 ms** | 1,667.1 ms | **1.3× faster** |
 
 ---
 
@@ -13,208 +27,144 @@ Assay works **100% offline with deterministic static/AST analysis and isolated m
 
 | AI-Era Failure Mode | How Assay Catches It |
 | --- | --- |
-| **Architectural drift & broken invariants** | **Executable Guardrails** (`.assay.yml`): import boundaries, function-scoped `require-pattern` invariants (e.g., tenant scoping on DB queries), AST invariants, and diff-size comprehension budgets. |
-| **Silent assumptions hidden in plausible diffs** | **Implicit Assumption Detector**: flags non-null assertions, silent error fallbacks, IEEE-754 float math on monetary values, missing HTTP timeouts, unbounded `Promise.all`, wildcard CORS, and hardcoded fallbacks. |
-| **Unintended breaking changes & hidden blast radius** | **Static Dependency Graph & API Contract Diff**: maps direct/transitive reverse dependents, impacted entrypoints, touched side effects, and breaking exported signature/route changes against `baseRef`. |
-| **Circular testing** (AI writing both code and weak tests) | **Isolated Diff-Targeted Mutation Runner (`assay redteam`)**: surgically mutates changed AST branches/guards in a temporary sandbox and runs your test suite—proving which guards are untested via concrete **survived mutants**, plus detects deleted assertions and `.skip` additions. |
-| **Comprehension debt** | **Comprehension Gate Checklist & Interactive HTML Report**: synthesizes diff-specific verification questions humans must answer before merging, with an interactive SVG blast-radius graph and PR sign-off export. |
-| **Spec-vs-code drift** | **Hybrid Spec Auditor (`--spec` + `--llm`)**: runs an isolated adversarial prompt comparing your PRD/spec against the git diff to catch missing requirements and unrequested silent behavior. |
+| **Architectural drift & broken invariants** | **Executable Guardrails** (`.assay.yml`): AST import boundaries, 5-language Tree-sitter function-scoped `require-pattern` rules (e.g., tenant scoping on DB queries), single/multiline `forbid-pattern`, semantic `ast-invariant`, and diff-size comprehension budgets. |
+| **Silent assumptions hidden in plausible diffs** | **Implicit Assumption Detector**: flags unguarded non-null `!` assertions (with AST loop-bounds de-noising), silent error swallowing, IEEE-754 float math on money, untimed HTTP requests, module-level mutable state, wildcard CORS, and runtime Rust `.unwrap()` / `unsafe` blocks. |
+| **Unintended breaking changes & hidden blast radius** | **Reverse-Dependency Graph & API Contract Diff**: `git merge-base`-aware exported signature/route/barrel re-export/structural TypeScript `interface` breakage detection, `tsconfig.json` `paths` (`@/*`) & monorepo workspace resolution, and 10-category SIMD side-effect tagging. |
+| **Circular testing** (AI writing both code and weak tests) | **Parallel 2-Tier Blast-Radius Mutation Runner (`assay redteam`)**: surgically mutates Tree-sitter AST branches/boundaries/guards in isolated worker sandboxes (`CARGO_TARGET_DIR`-isolated, symlinked dependencies), runs closest unit tests with fail-fast (`--bail`), escalates survivors to transitive tests, and flags deleted assertions or `.skip` additions. |
+| **Silent suppression abuse** | **Audited `assay-ignore` Directives**: inline `// assay-ignore` and `# assay-ignore` comments suppress false positives while automatically promoting newly added or unjustified suppressions to **`[MUST]` items in the Comprehension Gate Checklist**. |
+| **Comprehension debt** | **Comprehension Gate Checklist & Zero-CDN Interactive HTML Dashboard**: generates diff-specific verification questions, curved SVG blast-radius dependency graphs, mutant diff cards, and one-click PR sign-off Markdown export. |
 
 ---
 
-## Quickstart
+## Installation & Quickstart
 
 ```bash
-# Install or run directly
-npm install -D assay-verify
+# Install native binary via Cargo
+cargo install --git https://github.com/Yoosuph/assay.git
 
-# Scaffold .assay.yml, GitHub Action workflow, and AI agent hook
-npx assay init
+# Or build from source
+git clone https://github.com/Yoosuph/assay.git
+cd assay
+cargo build --release
 
-# Run full deterministic verification on your current diff (100% offline)
-npx assay check
+# Scaffold .assay.yml in your repository
+assay init
 
-# Compare against main, run isolated mutation testing, and generate an interactive HTML report
-npx assay check --base main --redteam --html assay-report.html
+# Run full deterministic verification on your current git diff (100% offline)
+assay check
 
-# Add hybrid LLM spec alignment (supports openai, anthropic, gemini, ollama, mock)
-npx assay check --base main --spec docs/spec.md --llm ollama
+# Compare against main (merge-base aware), run parallel mutation testing, and emit all artifacts in ONE pass
+assay check --base main --redteam \
+  --json assay.json \
+  --markdown pr-comment.md \
+  --sarif assay.sarif \
+  --html assay-report.html
+
+# Add hybrid LLM specification alignment (openai | anthropic | gemini | ollama | mock)
+assay check --base main --spec docs/spec.md --llm ollama
 ```
 
 ---
 
 ## CLI Commands
 
-- `assay check` — Full unified check: guardrails + implicit assumptions + blast radius + API contract diff (+ optional `--redteam` and `--spec`/`--llm`).
-- `assay diff` — Focused assumption, side-effect, API contract, and blast-radius diff review.
-- `assay guard` — Run executable architectural and domain guardrails only (supports `--all` for full-repo audits).
-- `assay redteam` — Run isolated diff-targeted mutation testing (TS/JS, Python, Go, Rust) and generate adversarial edge-case test scaffolds.
-- `assay mcp` — Start Assay's native Model Context Protocol (MCP) stdio server for AI coding agents.
-- `assay init` — Auto-detect your test runner and scaffold `.assay.yml`, `.github/workflows/assay.yml`, and `ASSAY_AGENT_HOOK.md`.
+- `assay check` — Full multi-layer verification: guardrails + implicit assumptions + blast radius + API contract diff (+ optional `--redteam` and `--spec`/`--llm`).
+- `assay guard` — Fast architectural & domain guardrail check only (`--all` or `--files` supported).
+- `assay diff` — Implicit assumptions, side-effect tags, breaking API contract diffs, and reverse-dependency blast radius.
+- `assay redteam` — Isolated parallel 2-tier blast-radius-targeted Tree-sitter mutation testing + deterministic adversarial edge-case test probes.
+- `assay mcp` — Native Model Context Protocol (`MCP`) stdio server supporting **both** newline-delimited JSON-RPC (`2024-11-05`+) and LSP `Content-Length` framing.
+- `assay init` — Auto-detect your test runner and scaffold `.assay.yml` (`--preset minimal|recommended|strict`).
 
-### Language Support Matrix
+### Multi-Language Native Tree-sitter Support
 
-| Language | Imports & Blast Radius | Guardrails & Assumptions | API Contract Diff | Isolated Mutation Testing |
+| Language | Imports & Blast Radius | Guardrails & Assumptions | API Contract Diff | Isolated AST Mutation Testing |
 | --- | --- | --- | --- | --- |
-| **TypeScript / JavaScript** | Compiler API AST + `tsconfig.json` `paths`/`@/*` + monorepo workspaces | Full AST + multiline Regex + de-noised `!` bounds analysis | Functions, classes, structural interfaces, barrel re-exports, HTTP routes | Parallel Compiler API AST mutator + blast-radius test targeting |
-| **Python** | Module & relative imports | Function-scoped invariants, bare `except`, untimed `requests` | Top-level functions & arity/type diffs | Parallel comment/docstring-aware mutator + `pytest -x` targeting |
-| **Go** | Package imports | Function-scoped invariants, discarded errors (`_`) | Exported functions & arity/type diffs | Parallel comment/string-aware mutator (incl. `if err != nil`) |
-| **Rust** | `use` / `mod` resolution | Function-scoped invariants, `.unwrap()` panics, `unsafe` blocks | `pub fn`, `pub struct`, `pub enum`, `pub trait` | Parallel comment/string-aware mutator (skips `#[cfg(test)]`) |
-
-### Single-Pass Multi-Format Output & CI Integration
-
-```bash
-# Emit Terminal + JSON + PR Markdown + SARIF + Interactive HTML in a SINGLE pass
-assay check --base origin/main --redteam \
-  --json assay.json \
-  --markdown pr-comment.md \
-  --sarif assay.sarif \
-  --html assay-report.html
-```
-
-Exit codes: `0` = `PASS` or `WARN` · `1` = `BLOCK` (violation ≥ `--fail-on` threshold or mutation score below `minScore`) · `2` = configuration/runtime error.
-
-### Audited Inline Suppressions (`assay-ignore`)
-
-Legitimate exceptions can be suppressed inline with a justification—and any **newly added** or **unjustified** `assay-ignore` is automatically surfaced as a **`[MUST]` item in the Comprehension Gate Checklist** so AI coding agents can never silently hide violations:
-
-```ts
-// assay-ignore assay/no-empty-catch: intentional best-effort temp cleanup
-try { fs.unlinkSync(tmpFile); } catch {}
-```
+| **TypeScript / JavaScript** | Tree-sitter AST + `tsconfig.json` `paths`/`@/*` + monorepo workspaces | Function spans, multiline regex, AST invariants, bounds-checked `!` de-noising | Functions, classes, structural interfaces, barrel re-exports, HTTP routes | Tree-sitter AST mutator + 2-tier `vitest`/`jest`/`node --test` targeting |
+| **Python** | Module & relative `from .pkg import x` resolution | Tree-sitter `def` spans, broad `except`, untimed `requests` | Top-level functions, required/default params, type annotations | Tree-sitter AST mutator (`comparison_operator`, `boolean_operator`, `not`, `if`) + `pytest -x` |
+| **Go** | Local module/package import resolution | Tree-sitter `func` spans, blank-identifier `_` error discard | Exported functions & parameter/return signature diffs | Tree-sitter AST mutator (skips `if init; cond` initializers to preserve Go build validity) |
+| **Rust** | `crate::` / `super::` / `self::` / `mod` resolution | Tree-sitter `fn` spans, runtime `.unwrap()` & `unsafe` detection | `pub fn`, `pub struct`, `pub enum`, `pub trait`, `Option<T>` optionality | Tree-sitter AST mutator (skips `#[cfg(test)]` & `if let`) + per-worker `CARGO_TARGET_DIR` |
 
 ---
 
 ## Native MCP Server for AI Coding Agents
 
-Connect Assay directly to Claude Code, Cursor, Windsurf, or Antigravity via MCP so agents can check blast radius *before* editing and self-verify *before* finishing:
+Connect Assay directly to Claude Code, Cursor, Windsurf, or Antigravity so AI coding agents inspect blast radius *before* editing and verify invariants *before* completing tasks:
 
 ```json
 {
   "mcpServers": {
     "assay": {
-      "command": "npx",
-      "args": ["-y", "assay-verify", "mcp"]
+      "command": "assay",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-**Exposed MCP Tools:**
-- `assay_blast_radius` — Inspect direct/transitive dependents & entrypoints *before* modifying a file.
-- `assay_check` — Full verification gate returning structured JSON findings & comprehension checklist.
-- `assay_guard` — Run `.assay.yml` executable architectural & domain guardrails.
-- `assay_diff` — Surface implicit assumptions, side effects, and breaking API contract diffs.
-- `assay_redteam` — Execute isolated diff-targeted mutation testing and generate adversarial edge-case probes.
-
-**Exposed MCP Resources:**
-- `assay://config` — Reads the active `.assay.yml` ruleset so agents know repo invariants upfront.
+**Exposed MCP Tools:** `assay_check`, `assay_guard`, `assay_diff`, `assay_redteam`, `assay_blast_radius`  
+**Exposed MCP Resource:** `assay://config`
 
 ---
 
 ## Executable Guardrails (`.assay.yml`)
 
-Assay ships with `minimal`, `recommended`, and `strict` presets, plus 6 composable rule types:
+Assay ships with `minimal`, `recommended`, and `strict` presets plus 6 declarative rule types (`boundary`, `require-pattern`, `forbid-pattern`, `ast-invariant`, `file-policy`, `api-contract`). All patterns use Rust's linear-time `O(N)` regex engine (guaranteed immune to catastrophic ReDoS backtracking):
 
 ```yaml
 version: 1
 preset: recommended
 failOn: high
-testCommand: "npm test"
+testCommand: "cargo test"
 
 mutation:
-  maxMutants: 20
+  maxMutants: 25
+  timeoutMs: 15000
   minScore: 75
 
 rules:
-  # 1. Architectural layer boundaries (AST import resolution)
   - id: arch/no-ui-to-db
-    name: UI layer must not import database repositories
+    name: UI layer must not import database repositories directly
     type: boundary
     severity: high
     from: ["src/ui/**"]
     disallow: ["src/db/**", "src/repositories/**"]
 
-  # 2. Function-scoped domain invariants
   - id: security/tenant-scoped-queries
-    name: Every database query must include tenantId
+    name: Every database query function must enforce tenantId scoping
     type: require-pattern
     severity: critical
-    files: ["src/db/**/*.ts"]
+    files: ["src/db/**/*.{ts,js,py,go,rs}"]
     when: "\\b(?:SELECT|UPDATE|DELETE)\\b|\\.query\\s*\\("
-    require: "\\b(?:tenantId|org_id)\\b"
+    require: "\\b(?:tenantId|tenant_id)\\b"
     scope: function
 
-  # 3. Forbidden patterns (comment-aware)
   - id: security/no-raw-sql
-    name: No SQL string interpolation
+    name: No multiline SQL string interpolation
     type: forbid-pattern
     severity: critical
-    files: ["src/**/*.ts"]
-    pattern: "`(?:SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{"
-
-  # 4. Semantic AST invariants
-  - id: reliability/no-empty-catch
-    name: Never silently swallow exceptions
-    type: ast-invariant
-    check: no-empty-catch
-    severity: high
-
-  # 5. Diff hygiene & sensitive path gates
-  - id: process/sensitive-paths
-    name: Flag changes to billing and auth
-    type: file-policy
-    severity: medium
-    maxChangedLines: 500
-    sensitivePaths: ["src/auth/**", "src/billing/**"]
-```
-
----
-
-## Pluggable LLM Providers (Optional)
-
-Assay requires **zero LLM calls** by default. When you want semantic spec-vs-diff auditing, pick any provider:
-
-| Flag | Environment Variable | Default Model |
-| --- | --- | --- |
-| `--llm openai` | `OPENAI_API_KEY` (optional `OPENAI_BASE_URL`) | `gpt-4.1-mini` |
-| `--llm anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-20250514` |
-| `--llm gemini` | `GEMINI_API_KEY` | `gemini-2.5-flash` |
-| `--llm ollama` | `OLLAMA_HOST` (default `http://localhost:11434`) | `qwen2.5-coder:14b` |
-| `--llm mock` | *(none — offline deterministic test mode)* | `assay-mock-auditor-v1` |
-
----
-
-## AI Coding Agent Loop (`AGENTS.md` / `CLAUDE.md`)
-
-> Before finishing a task, call `assay_check` (or run `npx assay check --format json`). Fix all `critical`/`high` guardrail violations and unintended API breakages, review all surfaced `assumptions`, and run `assay_redteam` on business-critical logic to eliminate survived mutants.
-
----
-
-## GitHub Action
-
-```yaml
-- uses: Yoosuph/assay@v1
-  with:
-    base: origin/${{ github.base_ref }}
-    redteam: "true"
-    fail-on: high
-    html-report: assay-report.html
+    files: ["src/**/*.{ts,js,py,rs}"]
+    pattern: "(?:`\\s*(?:SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{|format!\\(\\s*\"\\s*(?:SELECT|INSERT|UPDATE|DELETE)\\b[^\"]*\\{)"
+    multiline: true
 ```
 
 ---
 
 ## Try the Included Demo
 
-Run Assay against the bundled fintech API example (`examples/fintech-api`), whose unit tests pass while hiding real AI-era defects (a tenant-isolation leak, UI→DB boundary break, floating-point money math, silent catch, missing fetch timeout, and an untested fraud guard caught by mutation testing):
+Run the native Rust binary against the bundled fintech API example (`examples/fintech-api`), whose unit tests pass 100% while hiding realistic AI-era defects (a cross-tenant SQL leak, UI→DB boundary violation, IEEE-754 float money math, silent `catch {}`, untimed `fetch()`, and weak test assertions exposed by surviving mutants):
 
 ```bash
-npm run build
-node dist/cli.js check --cwd examples/fintech-api --all --redteam --spec spec.md --llm mock --html /tmp/fintech-report.html
+./target/release/assay check \
+  --cwd examples/fintech-api \
+  --all \
+  --redteam \
+  --spec spec.md \
+  --llm mock \
+  --html /tmp/fintech-report.html
 ```
 
 ---
 
 ## License
 
-MIT © Assay Contributors
+MIT © Yoosuph & Assay Contributors

@@ -1,12 +1,12 @@
 name: "Assay Verification Gate"
-description: "Executable guardrails, assumption & blast-radius diff review, and adversarial mutation verification for PRs."
+description: "Native Rust executable guardrails, assumption & blast-radius diff review, and adversarial mutation verification for PRs."
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
   base:
-    description: "Git base ref to diff against (e.g., origin/main)"
+    description: "Git base ref to diff against (e.g., origin/main...HEAD or HEAD~1)"
     required: false
     default: "HEAD~1"
   config:
@@ -18,11 +18,11 @@ inputs:
     required: false
     default: ""
   llm:
-    description: "Optional LLM provider (openai | anthropic | gemini | ollama | none)"
+    description: "Optional LLM provider (openai | anthropic | gemini | ollama | mock | none)"
     required: false
     default: "none"
   redteam:
-    description: "Run isolated diff-targeted mutation testing (true | false)"
+    description: "Run isolated parallel blast-radius-targeted mutation testing (true | false)"
     required: false
     default: "false"
   fail-on:
@@ -52,15 +52,14 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Prepare Assay CLI
+    - name: Build native Assay Rust binary
       shell: bash
       run: |
-        if [ ! -f "$GITHUB_ACTION_PATH/dist/cli.js" ] && [ -f "$GITHUB_ACTION_PATH/package.json" ]; then
-          npm --prefix "$GITHUB_ACTION_PATH" ci --ignore-scripts
-          npm --prefix "$GITHUB_ACTION_PATH" run build
+        if [ ! -x "$GITHUB_ACTION_PATH/target/release/assay" ]; then
+          cargo build --release --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml"
         fi
 
-    - name: Run Assay (Single-Pass Verification)
+    - name: Run Assay (Single-Pass Native Verification)
       id: run-assay
       shell: bash
       env:
@@ -105,25 +104,20 @@ runs:
         fi
 
         set +e
-        if [ -f "$GITHUB_ACTION_PATH/dist/cli.js" ]; then
-          node "$GITHUB_ACTION_PATH/dist/cli.js" "${ARGS[@]}"
-          EXIT_CODE=$?
-        else
-          npx --yes assay-verify "${ARGS[@]}"
-          EXIT_CODE=$?
-        fi
+        "$GITHUB_ACTION_PATH/target/release/assay" "${ARGS[@]}"
+        EXIT_CODE=$?
         set -e
 
         if [ -s "$MD_OUT" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
         fi
 
-        if [ -s "$JSON_OUT" ]; then
-          node -e '
-            const fs = require("node:fs");
-            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `verdict=${r.summary.verdict}\ngrade=${r.summary.grade}\nscore=${r.summary.score}\n`);
-          ' "$JSON_OUT"
+        if [ -s "$JSON_OUT" ] && command -v jq >/dev/null 2>&1; then
+          {
+            echo "verdict=$(jq -r '.summary.verdict' "$JSON_OUT")"
+            echo "grade=$(jq -r '.summary.grade' "$JSON_OUT")"
+            echo "score=$(jq -r '.summary.score' "$JSON_OUT")"
+          } >> "$GITHUB_OUTPUT"
         fi
 
         rm -f "$JSON_OUT" "$MD_OUT"

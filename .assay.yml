@@ -1,62 +1,57 @@
 version: 1
 preset: recommended
 failOn: high
-testCommand: "npm test"
+testCommand: "cargo test"
 
 ignore:
-  - "dist/**"
+  - "target/**"
   - "examples/**"
   - "coverage/**"
 
 entrypoints:
-  - "src/cli.ts"
-  - "src/index.ts"
+  - "src/main.rs"
+  - "src/lib.rs"
 
 mutation:
   maxMutants: 15
-  timeoutMs: 20000
+  timeoutMs: 30000
   minScore: 70
 
 rules:
   - id: arch/reporters-no-engine-import
-    name: Reporters must stay pure and not import engine or CLI
+    name: Reporters must stay pure and not import engine, mutator, MCP, or LLM modules
     type: boundary
     severity: high
     from: ["src/reporters/**"]
-    disallow: ["src/engine.ts", "src/cli.ts", "src/redteam/**"]
-    remediation: "Reporters should only depend on AssayReport types."
+    disallow: ["src/engine.rs", "src/main.rs", "src/mutator.rs", "src/llm.rs", "src/mcp.rs"]
+    remediation: "Reporters must only format AssayReport data structures from crate::types."
 
   - id: arch/core-no-llm-coupling
     name: Deterministic core analyzers must not import LLM providers
     type: boundary
     severity: critical
-    from: ["src/core/**"]
-    disallow: ["src/llm/**"]
-    remediation: "Keep src/core 100% deterministic and offline; orchestrate hybrid LLM calls in src/engine.ts."
-
-  - id: assay/no-empty-catch
-    name: No silent catch blocks
-    type: ast-invariant
-    check: no-empty-catch
-    severity: high
-    files: ["src/**/*.ts"]
-    exclude: ["src/utils/git.ts", "src/config/loader.ts", "src/core/ast-analyzer.ts", "src/core/guardrails.ts", "src/core/assumptions.ts", "src/core/api-contract.ts", "src/redteam/mutator.ts"]
+    from:
+      - "src/ast.rs"
+      - "src/blast_radius.rs"
+      - "src/guardrails.rs"
+      - "src/assumptions.rs"
+      - "src/api_contract.rs"
+      - "src/suppressions.rs"
+      - "src/comprehension.rs"
+      - "src/diff.rs"
+      - "src/glob.rs"
+      - "src/git.rs"
+      - "src/mutator.rs"
+      - "src/probes.rs"
+    disallow: ["src/llm.rs"]
+    remediation: "Keep core analyzers 100% deterministic and offline; orchestrate optional LLM calls in src/engine.rs."
 
   - id: assay/no-raw-sql-interpolation
     name: No string interpolation in SQL queries
     type: forbid-pattern
     severity: critical
-    files: ["src/**/*.ts"]
-    exclude: ["src/core/ast-analyzer.ts", "src/config/loader.ts", "src/cli.ts"]
-    pattern: "(?:`\\s*(?:SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{[^}]+\\}|(?:SELECT|INSERT|UPDATE|DELETE)\\b[^\\n]*\\+\\s*[a-zA-Z_$])"
+    files: ["src/**/*.rs"]
+    exclude: ["src/ast.rs", "src/config.rs", "src/probes.rs"]
+    pattern: "(?:format!\\(\\s*\"\\s*(?:SELECT|INSERT|UPDATE|DELETE)\\b[^\"]*\\{|(?:SELECT|INSERT|UPDATE|DELETE)\\b[^\\n]*\\+\\s*[a-zA-Z_$])"
     ignoreComments: true
     multiline: true
-
-  - id: assay/no-eval-or-unsafe-exec
-    name: No eval() or dynamic Function()
-    type: forbid-pattern
-    severity: critical
-    files: ["src/**/*.ts"]
-    exclude: ["src/config/loader.ts"]
-    pattern: "\\b(?:eval\\s*\\(|new\\s+Function\\s*\\()"
-    ignoreComments: true
